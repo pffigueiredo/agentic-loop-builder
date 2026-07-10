@@ -394,7 +394,7 @@ function deriveLoops(graph: Graph): void {
   }
 }
 
-function reaches(graph: Graph, start: string, target: string): boolean {
+export function reaches(graph: Graph, start: string, target: string): boolean {
   const seen = new Set<string>();
   const stack = [start];
   while (stack.length > 0) {

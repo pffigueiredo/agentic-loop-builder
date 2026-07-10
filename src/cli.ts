@@ -3,8 +3,9 @@
 // The direct analog of today's `python3.8 scripts/<x>.py`. Dispatches each
 // subcommand to its module's main and exits with the returned code.
 //
-// Subcommands: validate (Phase 1); run / view land in later phases.
+// Subcommands: validate, run (Phase 1-2); view lands in a later phase.
 
+import { mainRun } from "./run.ts";
 import { mainValidate } from "./validate.ts";
 
 async function main(): Promise<number> {
@@ -13,6 +14,8 @@ async function main(): Promise<number> {
   switch (subcommand) {
     case "validate":
       return mainValidate(rest);
+    case "run":
+      return mainRun(rest);
     default:
       process.stderr.write(
         `usage: cli.ts <validate|run|view> [args...]\n`,

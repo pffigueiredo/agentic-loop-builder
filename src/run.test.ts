@@ -1,0 +1,453 @@
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import type { LaunchResult, LaunchSpec, Launcher } from "./run.ts";
+import { RunError, run } from "./run.ts";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const EXAMPLE = resolve(HERE, "..", "assets", "example-loop.md");
+const exampleText = (): string => readFileSync(EXAMPLE, { encoding: "utf-8" });
+
+let tmp: string;
+
+beforeEach(() => {
+  tmp = mkdtempSync(join(tmpdir(), "run-"));
+});
+
+afterEach(() => {
+  rmSync(tmp, { recursive: true, force: true });
+});
+
+const SEQ = `# t
+\`\`\`mermaid
+flowchart TD
+    a["A"] -->|x.md| b["B"]
+\`\`\`
+## Prompts
+### a
+write x.md
+### b
+read x.md
+`;
+
+const SEQ_SHARED = `# t
+\`\`\`mermaid
+flowchart TD
+    a["A"] -->|x.md| b["B"]:::shared
+\`\`\`
+## Prompts
+### a
+write x.md
+### b
+read x.md
+`;
+
+const SEQ3 = `# t
+\`\`\`mermaid
+flowchart TD
+    a["A"] -->|x.md| b["B"]
+    b -->|y.md| c["done"]
+\`\`\`
+## Prompts
+### a
+write x.md
+### b
+read x.md; write y.md
+`;
+
+const CAP2 = `# cap2
+\`\`\`mermaid
+flowchart TD
+    work["work"] -->|w.md| gate{"again? (stop after 2)"}
+    gate -->|w.md| work
+    gate --> done["done"]
+\`\`\`
+## Prompts
+### work
+do work; write w.md
+### gate
+read w.md; end CONTINUE or STOP
+`;
+
+const BRANCH = `# branch
+\`\`\`mermaid
+flowchart TD
+    start["start"] -->|s.md| gate{"go?"}
+    gate -->|yes: s.md| review
+    gate -->|yes: s.md| effect
+    subgraph pass [in parallel]
+        review["review"]
+        effect["effect"]
+    end
+    review -->|r.md| report["report"]
+    effect -->|e.md| report
+    report -->|rep.md| done["done"]
+    gate -->|no: s.md| stopped["stopped"]
+\`\`\`
+## Prompts
+### start
+write s.md
+### gate
+read s.md; end YES or NO
+### review
+write r.md
+### effect
+write e.md
+### report
+write rep.md
+`;
+
+// A forward branch whose YES targets a subgraph would need parallel-group
+// support (Phase 3). This linear branch keeps YES on a single successor so the
+// sequential engine can route it.
+const LINEAR_BRANCH = `# branch
+\`\`\`mermaid
+flowchart TD
+    start["start"] -->|s.md| gate{"go?"}
+    gate -->|yes: s.md| work["work"]
+    work -->|w.md| report["report"]
+    report -->|rep.md| done["done"]
+    gate -->|no: s.md| stopped["stopped"]
+\`\`\`
+## Prompts
+### start
+write s.md
+### gate
+read s.md; end YES or NO
+### work
+write w.md
+### report
+write rep.md
+`;
+
+const FALLBACK_BRANCH = `# fallback
+\`\`\`mermaid
+flowchart TD
+    start["start"] -->|s.md| gate{"go?"}
+    gate -->|yes: s.md| work["work"]
+    gate --> done["done"]
+\`\`\`
+## Prompts
+### start
+write s.md
+### gate
+end YES or NO
+### work
+write w.md
+`;
+
+class FakeLauncher {
+  calls: LaunchSpec[] = [];
+  private verdicts: Record<string, string[]>;
+  private skip: Set<string>;
+
+  constructor(verdicts: Record<string, string[]> = {}, skipOutputs: string[] = []) {
+    this.verdicts = Object.fromEntries(Object.entries(verdicts).map(([k, v]) => [k, [...v]]));
+    this.skip = new Set(skipOutputs);
+  }
+
+  launcher: Launcher = async (spec: LaunchSpec): Promise<LaunchResult> => {
+    if (!this.skip.has(spec.nodeId)) {
+      for (const p of spec.outputPaths) {
+        mkdirSync(dirname(p), { recursive: true });
+        writeFileSync(p, `from ${spec.nodeId}`);
+      }
+    }
+    this.calls.push(spec);
+    const n = this.calls.length;
+    const queue = this.verdicts[spec.nodeId];
+    const text = queue && queue.length > 0 ? queue.shift()! : "";
+    return { resultText: text, sessionId: `sid-${spec.nodeId}-${n}` };
+  };
+
+  ids(): string[] {
+    return this.calls.map((c) => c.nodeId);
+  }
+
+  specFor(nodeId: string): LaunchSpec {
+    return this.calls.find((c) => c.nodeId === nodeId)!;
+  }
+}
+
+function writeLoop(text: string, name = "loop.md"): string {
+  const p = join(tmp, name);
+  writeFileSync(p, text);
+  return p;
+}
+
+function progress(runDir: string): Record<string, unknown>[] {
+  const log = join(runDir, ".progress.jsonl");
+  if (!existsSync(log)) {
+    return [];
+  }
+  return readFileSync(log, { encoding: "utf-8" })
+    .split("\n")
+    .filter((l) => l.trim())
+    .map((l) => JSON.parse(l));
+}
+
+describe("TestU4Core", () => {
+  test("dry run spawns nothing", async () => {
+    const explode: Launcher = async () => {
+      throw new Error("dry-run must not spawn");
+    };
+    const result = await run(EXAMPLE, null, explode, { dryRun: true });
+    const nodes = result.plan!.map((r) => r.node);
+    expect(new Set(nodes)).toEqual(new Set(["review", "check", "fix", "done"]));
+    const review = result.plan!.find((r) => r.node === "review")!;
+    expect(review.writes).toEqual(["findings.md"]);
+  });
+
+  test("sequence threads artifact", async () => {
+    const loop = writeLoop(SEQ);
+    const fake = new FakeLauncher();
+    await run(loop, join(tmp, "run"), fake.launcher, { fresh: true });
+    expect(fake.ids()).toEqual(["a", "b"]);
+    const bInputs = fake.specFor("b").inputPaths.map((p) => basename(p));
+    expect(bInputs).toContain("x.md");
+  });
+
+  test("shared resumes predecessor", async () => {
+    const loop = writeLoop(SEQ_SHARED);
+    const fake = new FakeLauncher();
+    await run(loop, join(tmp, "run"), fake.launcher, { fresh: true });
+    expect(fake.specFor("b").resumeSessionId).toBe("sid-a-1");
+    expect(fake.specFor("a").resumeSessionId).toBeNull();
+  });
+
+  test("resume from saved cursor", async () => {
+    const loop = writeLoop(SEQ3);
+    const runDir = join(tmp, "run");
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(join(runDir, "x.md"), "a already ran");
+    writeFileSync(
+      join(runDir, ".state.json"),
+      JSON.stringify({ cursor: "b", iters: {}, sessions: { a: "sid-a-1" }, steps: ["a"] }),
+    );
+    const fake = new FakeLauncher();
+    await run(loop, runDir, fake.launcher); // not fresh -> resume
+    expect(fake.ids()).toEqual(["b"]); // a was skipped
+  });
+
+  test("missing output aborts", async () => {
+    const loop = writeLoop(SEQ);
+    const fake = new FakeLauncher({}, ["a"]);
+    await expect(run(loop, join(tmp, "run"), fake.launcher, { fresh: true })).rejects.toBeInstanceOf(
+      RunError,
+    );
+  });
+});
+
+describe("TestU5Loops", () => {
+  test("loop converges on stop", async () => {
+    const loop = writeLoop(exampleText());
+    const fake = new FakeLauncher({ check: ["CONTINUE", "CONTINUE", "STOP"] });
+    const result = await run(loop, join(tmp, "run"), fake.launcher, { fresh: true });
+    const ids = fake.ids();
+    expect(ids.filter((i) => i === "fix").length).toBe(2);
+    expect(ids.filter((i) => i === "review").length).toBe(3);
+    expect(ids.filter((i) => i === "check").length).toBe(3);
+    expect(result.run_dir).toBeTruthy();
+  });
+
+  test("cap halts runaway loop", async () => {
+    const loop = writeLoop(CAP2);
+    const fake = new FakeLauncher({ gate: Array(10).fill("CONTINUE") });
+    await run(loop, join(tmp, "run"), fake.launcher, { fresh: true });
+    const ids = fake.ids();
+    expect(ids.filter((i) => i === "work").length).toBe(3); // initial + cap(2) loop-backs
+    expect(ids.filter((i) => i === "gate").length).toBe(3);
+  });
+});
+
+describe("TestForwardBranch", () => {
+  async function runBranch(verdict: string | null): Promise<string[]> {
+    const loop = writeLoop(LINEAR_BRANCH);
+    const fake = new FakeLauncher(verdict !== null ? { gate: [verdict] } : {});
+    await run(loop, join(tmp, "run"), fake.launcher, { fresh: true });
+    return fake.ids();
+  }
+
+  test("yes runs the work branch", async () => {
+    const ids = await runBranch("YES");
+    expect(new Set(ids)).toEqual(new Set(["start", "gate", "work", "report"]));
+    expect(ids[ids.length - 1]).toBe("report");
+  });
+
+  test("no stops before the work", async () => {
+    const ids = await runBranch("NO");
+    expect(ids).toEqual(["start", "gate"]); // stops at the terminal
+  });
+
+  test("unrecognized verdict fails safe to terminal", async () => {
+    const ids = await runBranch("maybe?");
+    expect(ids).not.toContain("work"); // fail-safe takes the run-ending branch
+  });
+});
+
+describe("TestProgressEvents", () => {
+  test("start written before blocking call (R1)", async () => {
+    const loop = writeLoop(SEQ);
+    const runDir = join(tmp, "run");
+    const phasesAtCall: Record<string, string[]> = {};
+    const fake = new FakeLauncher();
+    const probe: Launcher = async (spec) => {
+      const log = join(spec.runDir, ".progress.jsonl");
+      const phases: string[] = [];
+      if (existsSync(log)) {
+        for (const line of readFileSync(log, { encoding: "utf-8" }).split("\n")) {
+          if (line.trim()) {
+            const e = JSON.parse(line);
+            if (e.node === spec.nodeId) {
+              phases.push(e.phase);
+            }
+          }
+        }
+      }
+      phasesAtCall[spec.nodeId] = phases;
+      return fake.launcher(spec);
+    };
+    await run(loop, runDir, probe, { fresh: true });
+    expect(phasesAtCall.a).toEqual(["start"]); // own start on disk, end not yet
+    const aPhases = progress(runDir)
+      .filter((e) => e.node === "a")
+      .map((e) => e.phase);
+    expect(aPhases.slice(0, 2)).toEqual(["start", "end"]);
+  });
+
+  test("each node has one end after its start (R2)", async () => {
+    const loop = writeLoop(SEQ);
+    const runDir = join(tmp, "run");
+    await run(loop, runDir, new FakeLauncher().launcher, { fresh: true });
+    const events = progress(runDir);
+    for (const node of ["a", "b"]) {
+      const phases = events.filter((e) => e.node === node).map((e) => e.phase);
+      expect(phases).toEqual(["start", "end"]);
+    }
+  });
+
+  test("loop records verdicts in order (R3)", async () => {
+    const loop = writeLoop(exampleText());
+    const runDir = join(tmp, "run");
+    const fake = new FakeLauncher({ check: ["CONTINUE", "CONTINUE", "STOP"] });
+    await run(loop, runDir, fake.launcher, { fresh: true });
+    const verdicts = progress(runDir)
+      .filter((e) => e.phase === "decision" && e.node === "check")
+      .map((e) => e.verdict);
+    expect(verdicts).toEqual(["CONTINUE", "CONTINUE", "STOP"]);
+  });
+
+  test("forward branch records chosen guard (R3)", async () => {
+    for (const [verdict, expected] of [
+      ["YES", "yes"],
+      ["NO", "no"],
+    ] as const) {
+      const subdir = mkdtempSync(join(tmp, "b-"));
+      const loop = join(subdir, "loop.md");
+      writeFileSync(loop, LINEAR_BRANCH);
+      const runDir = join(subdir, "run");
+      const fake = new FakeLauncher({ gate: [verdict] });
+      await run(loop, runDir, fake.launcher, { fresh: true });
+      const decisions = progress(runDir)
+        .filter((e) => e.phase === "decision" && e.node === "gate")
+        .map((e) => e.verdict);
+      expect(decisions).toEqual([expected]);
+    }
+  });
+
+  test("forward branch fallback sentinel (R3 fail-safe)", async () => {
+    const loop = writeLoop(FALLBACK_BRANCH);
+    const runDir = join(tmp, "run");
+    const fake = new FakeLauncher({ gate: ["maybe?"] });
+    await run(loop, runDir, fake.launcher, { fresh: true });
+    const decisions = progress(runDir)
+      .filter((e) => e.phase === "decision" && e.node === "gate")
+      .map((e) => e.verdict);
+    expect(decisions).toEqual(["fallback"]);
+  });
+
+  test("loop node iter counts per node (AE4)", async () => {
+    const loop = writeLoop(exampleText());
+    const runDir = join(tmp, "run");
+    const fake = new FakeLauncher({ check: ["CONTINUE", "CONTINUE", "STOP"] });
+    await run(loop, runDir, fake.launcher, { fresh: true });
+    const events = progress(runDir);
+    const fixStarts = events.filter((e) => e.phase === "start" && e.node === "fix");
+    expect(fixStarts.map((e) => e.iter)).toEqual([1, 2]);
+    expect(fixStarts.map((e) => e.cap)).toEqual([5, 5]);
+    const loopIters = events
+      .filter((e) => e.phase === "start" && e.iter !== null)
+      .map((e) => e.iter as number);
+    expect(loopIters.every((i) => i <= 5)).toBe(true);
+  });
+
+  test("non-loop node has null iter (AE4)", async () => {
+    const loop = writeLoop(SEQ);
+    const runDir = join(tmp, "run");
+    await run(loop, runDir, new FakeLauncher().launcher, { fresh: true });
+    const starts = progress(runDir).filter((e) => e.phase === "start");
+    expect(starts.every((e) => e.iter === null && e.cap === null)).toBe(true);
+  });
+
+  test("node failure emits failed naming node (R9)", async () => {
+    const loop = writeLoop(SEQ);
+    const runDir = join(tmp, "run");
+    const fake = new FakeLauncher({}, ["a"]); // a writes nothing -> RunError
+    await expect(run(loop, runDir, fake.launcher, { fresh: true })).rejects.toBeInstanceOf(RunError);
+    const events = progress(runDir);
+    const failed = events.filter((e) => e.phase === "failed");
+    expect(failed.length).toBe(1);
+    expect(failed[0]!.node === "a" || String(failed[0]!.error).includes("a")).toBe(true);
+    expect(events.filter((e) => e.phase === "done").length).toBe(0);
+  });
+
+  test("done emitted once and not on reinvocation (R9)", async () => {
+    const loop = writeLoop(SEQ);
+    const runDir = join(tmp, "run");
+    await run(loop, runDir, new FakeLauncher().launcher, { fresh: true });
+    let done = progress(runDir).filter((e) => e.phase === "done");
+    expect(done.length).toBe(1);
+    expect(done[0]!.steps).toBe(2); // a, b
+    await run(loop, runDir, new FakeLauncher().launcher); // re-invoke complete run, not fresh
+    done = progress(runDir).filter((e) => e.phase === "done");
+    expect(done.length).toBe(1);
+  });
+
+  test("fresh truncates progress log (R5)", async () => {
+    const loop = writeLoop(SEQ);
+    const runDir = join(tmp, "run");
+    await run(loop, runDir, new FakeLauncher().launcher, { fresh: true });
+    const first = progress(runDir).length;
+    await run(loop, runDir, new FakeLauncher().launcher, { fresh: true }); // start over
+    expect(progress(runDir).length).toBe(first); // not doubled
+  });
+
+  test("dry run writes no progress log (R5)", async () => {
+    const loop = writeLoop(exampleText());
+    const runDir = join(tmp, "run");
+    await run(loop, runDir, new FakeLauncher().launcher, { dryRun: true });
+    expect(existsSync(join(runDir, ".progress.jsonl"))).toBe(false);
+  });
+});
+
+// Guard against unintended parallel-group activation before Phase 3: BRANCH's
+// YES fans into a subgraph, so the sequential engine must reject it structurally
+// rather than silently mis-route.
+describe("TestParallelDeferred", () => {
+  test("group cursor is rejected pre-Phase-3", async () => {
+    const loop = writeLoop(BRANCH);
+    const fake = new FakeLauncher({ gate: ["YES"] });
+    await expect(run(loop, join(tmp, "run"), fake.launcher, { fresh: true })).rejects.toBeInstanceOf(
+      RunError,
+    );
+  });
+});
