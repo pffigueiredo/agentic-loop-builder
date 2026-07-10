@@ -219,3 +219,9 @@ __marimo__/
 
 # Loop run folders (state + artifacts written by loop-builder:run)
 .loop-builder/
+
+# Node / Bun (TypeScript runtime dev deps)
+node_modules/
+
+# Riptide artifacts (cloud-synced)
+.humanlayer/tasks/

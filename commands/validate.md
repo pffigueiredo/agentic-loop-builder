@@ -9,10 +9,10 @@ Validate a `loop.md` against the format contract: does it parse, does every loop
 
 ## Execution
 
-Run the validator with a **Python 3.8+** interpreter — use the repo's `python3` if it is 3.8 or newer, otherwise `python3.8`:
+Run the validator with **Bun** (requires `bun` on PATH):
 
 ```bash
-python3.8 ${CLAUDE_PLUGIN_ROOT}/scripts/validate_loop.py $ARGUMENTS
+bun ${CLAUDE_PLUGIN_ROOT}/src/cli.ts validate $ARGUMENTS
 ```
 
 Report the outcome:
