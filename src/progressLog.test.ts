@@ -55,11 +55,12 @@ describe("TestHappyPath", () => {
 });
 
 describe("TestConcurrentAppend", () => {
-  // The 20-way barrier proof lands in Phase 3; this smaller fan-out exercises the
-  // async-mutex serialization: concurrent emits must not interleave and each seq
-  // must be unique and contiguous.
+  // The concurrency proof (R4 substrate): 20 concurrent promises — a Promise
+  // fan-out replacing Python's threading.Barrier + 20 threads — each append a
+  // start+end. All 2N lines must parse individually (no interleave), and the seqs
+  // must be unique and contiguous, proving the async mutex serializes appends.
   test("concurrent start+end: unique contiguous seq, no interleave", async () => {
-    const n = 8;
+    const n = 20;
     const path = join(tmp, ".progress.jsonl");
     const log = new ProgressLog(path);
     await Promise.all(

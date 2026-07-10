@@ -145,6 +145,68 @@ end YES or NO
 write w.md
 `;
 
+const PARALLEL_RUN = `# parallel
+\`\`\`mermaid
+flowchart TD
+    subgraph checks [run in parallel]
+        lint["lint"]
+        types["types"]
+    end
+    lint -->|lint.md| summarize["summarize"]
+    types -->|types.md| summarize
+\`\`\`
+## Prompts
+### lint
+run lint; write lint.md
+### types
+run types; write types.md
+### summarize
+read lint.md and types.md
+`;
+
+const PARALLEL3 = `# parallel3
+\`\`\`mermaid
+flowchart TD
+    subgraph checks [run in parallel]
+        a1["a1"]
+        a2["a2"]
+        a3["a3"]
+    end
+    a1 -->|a1.md| summ["summ"]
+    a2 -->|a2.md| summ
+    a3 -->|a3.md| summ
+\`\`\`
+## Prompts
+### a1
+write a1.md
+### a2
+write a2.md
+### a3
+write a3.md
+### summ
+read all three
+`;
+
+// A parallel group whose members fan out to two distinct joins. groupJoin rejects
+// this AFTER the members have run — a structural abort validate does not catch, so
+// the emitted \`failed\` event (node: null) is the only completion signal (R9).
+const TWO_JOIN = `# twojoin
+\`\`\`mermaid
+flowchart TD
+    subgraph g [in parallel]
+        p1["p1"]
+        p2["p2"]
+    end
+    p1 -->|p1.md| j1["j1"]
+    p2 -->|p2.md| j2["j2"]
+\`\`\`
+## Prompts
+### p1
+write p1.md
+### p2
+write p2.md
+`;
+
 class FakeLauncher {
   calls: LaunchSpec[] = [];
   private verdicts: Record<string, string[]>;
@@ -294,6 +356,22 @@ describe("TestForwardBranch", () => {
   });
 });
 
+describe("TestU6Parallel", () => {
+  test("parallel then join", async () => {
+    const loop = writeLoop(PARALLEL_RUN);
+    const fake = new FakeLauncher();
+    await run(loop, join(tmp, "run"), fake.launcher, { fresh: true });
+    const ids = fake.ids();
+    expect(new Set(ids)).toEqual(new Set(["lint", "types", "summarize"]));
+    expect(ids[ids.length - 1]).toBe("summarize"); // join runs after the whole group
+    const sumInputs = fake
+      .specFor("summarize")
+      .inputPaths.map((p) => basename(p))
+      .sort();
+    expect(sumInputs).toEqual(["lint.md", "types.md"]);
+  });
+});
+
 describe("TestProgressEvents", () => {
   test("start written before blocking call (R1)", async () => {
     const loop = writeLoop(SEQ);
@@ -398,6 +476,42 @@ describe("TestProgressEvents", () => {
     expect(starts.every((e) => e.iter === null && e.cap === null)).toBe(true);
   });
 
+  test("parallel group records each member (AE3/R4)", async () => {
+    const loop = writeLoop(PARALLEL3);
+    const runDir = join(tmp, "run");
+    await run(loop, runDir, new FakeLauncher().launcher, { fresh: true });
+    const events = progress(runDir);
+    for (const member of ["a1", "a2", "a3"]) {
+      const phases = events.filter((e) => e.node === member).map((e) => e.phase);
+      expect(phases).toEqual(["start", "end"]); // one start + one end each
+    }
+    const starts = events
+      .filter((e) => e.phase === "start")
+      .map((e) => e.node as string)
+      .filter((s) => s.startsWith("a"))
+      .sort();
+    expect(starts).toEqual(["a1", "a2", "a3"]);
+  });
+
+  test("structural abort emits failed with null node (R9)", async () => {
+    const loop = writeLoop(TWO_JOIN);
+    const runDir = join(tmp, "run");
+    await expect(run(loop, runDir, new FakeLauncher().launcher, { fresh: true })).rejects.toBeInstanceOf(
+      RunError,
+    );
+    const events = progress(runDir);
+    // Members ran, then the multi-join aborted: a terminal event must exist so a
+    // viewer does not spin forever.
+    const starts = events
+      .filter((e) => e.phase === "start")
+      .map((e) => e.node as string)
+      .sort();
+    expect(starts).toEqual(["p1", "p2"]);
+    const failed = events.filter((e) => e.phase === "failed");
+    expect(failed.length).toBe(1);
+    expect(failed[0]!.node).toBeNull(); // structural abort: not attributable to one node
+  });
+
   test("node failure emits failed naming node (R9)", async () => {
     const loop = writeLoop(SEQ);
     const runDir = join(tmp, "run");
@@ -439,15 +553,15 @@ describe("TestProgressEvents", () => {
   });
 });
 
-// Guard against unintended parallel-group activation before Phase 3: BRANCH's
-// YES fans into a subgraph, so the sequential engine must reject it structurally
-// rather than silently mis-route.
-describe("TestParallelDeferred", () => {
-  test("group cursor is rejected pre-Phase-3", async () => {
+// BRANCH's YES fans into a parallel subgraph (review + effect) that joins at
+// report — a forward branch feeding a parallel group, now supported in Phase 3.
+describe("TestForwardBranchIntoGroup", () => {
+  test("yes runs the review group then the join", async () => {
     const loop = writeLoop(BRANCH);
     const fake = new FakeLauncher({ gate: ["YES"] });
-    await expect(run(loop, join(tmp, "run"), fake.launcher, { fresh: true })).rejects.toBeInstanceOf(
-      RunError,
-    );
+    await run(loop, join(tmp, "run"), fake.launcher, { fresh: true });
+    const ids = fake.ids();
+    expect(new Set(ids)).toEqual(new Set(["start", "gate", "review", "effect", "report"]));
+    expect(ids[ids.length - 1]).toBe("report"); // join runs after the group
   });
 });

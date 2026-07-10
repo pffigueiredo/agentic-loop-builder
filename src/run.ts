@@ -20,6 +20,7 @@ import type { Edge, Graph, Loop, Node } from "./graph.ts";
 import { parseLoop, reaches } from "./graph.ts";
 import { ProgressLog } from "./progressLog.ts";
 
+const MAX_PARALLEL = 4;
 const GROUP_PREFIX = "GROUP:";
 const VERDICT_RE = /\b(continue|stop)\b/gi;
 const BRANCH_WORD_RE = /[a-z][\w-]*/g;
@@ -142,6 +143,30 @@ function resumeSession(graph: Graph, node: Node, sessions: Record<string, string
     return null;
   }
   return sessions[preds[0]!.src] ?? null;
+}
+
+function members(graph: Graph, group: string): string[] {
+  return graph.groups.get(group) ?? [];
+}
+
+// The single node a parallel group fans into (v1 supports exactly one join).
+function groupJoin(graph: Graph, memberIds: string[]): string | null {
+  const memberSet = new Set(memberIds);
+  const dsts = new Set<string>();
+  for (const m of memberIds) {
+    for (const e of graph.outEdges(m)) {
+      if (!memberSet.has(e.dst)) {
+        dsts.add(e.dst);
+      }
+    }
+  }
+  if (dsts.size > 1) {
+    const sorted = [...dsts].sort();
+    throw new RunError(
+      `parallel group ${JSON.stringify(memberIds)} has multiple joins ${JSON.stringify(sorted)}; v1 supports one`,
+    );
+  }
+  return dsts.size > 0 ? dsts.values().next().value! : null;
 }
 
 function entry(graph: Graph): string | null {
@@ -402,6 +427,52 @@ async function runNode(
   return [node.id, result.sessionId, result.resultText];
 }
 
+// Bounded-concurrency Promise.all: `limit` workers each pull the next task, so no
+// more than `limit` run at once; results keep task order. The first rejection
+// propagates (like Promise.all and Python's `future.result()`); in-flight siblings
+// keep running rather than being aborted. Hand-rolled — no p-limit dependency.
+function boundedAll<T>(tasks: (() => Promise<T>)[], limit: number): Promise<T[]> {
+  const results: T[] = new Array(tasks.length);
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    while (cursor < tasks.length) {
+      const idx = cursor++;
+      results[idx] = await tasks[idx]!();
+    }
+  };
+  const workers = Array.from({ length: Math.min(limit, tasks.length) }, () => worker());
+  return Promise.all(workers).then(() => results);
+}
+
+// Run a parallel group's members concurrently (bounded); abort if any fails.
+// `iters`/`caps` map each member id to its precomputed loop position, passed
+// through so each worker records its own start with the right iteration. The
+// sessions map is snapshotted for the multi-member case so workers never read it
+// mid-mutation.
+async function runGroup(
+  graph: Graph,
+  memberNodes: Node[],
+  runDir: string,
+  launcher: Launcher,
+  sessions: Record<string, string>,
+  recorder: ProgressLog | null,
+  iters: Record<string, number>,
+  caps: Record<string, number>,
+): Promise<[string, string, string][]> {
+  if (memberNodes.length === 1) {
+    const m = memberNodes[0]!;
+    return [
+      await runNode(graph, m, runDir, launcher, sessions, recorder, iters[m.id] ?? null, caps[m.id] ?? null),
+    ];
+  }
+  const snapshot = { ...sessions };
+  const tasks = memberNodes.map(
+    (m) => (): Promise<[string, string, string]> =>
+      runNode(graph, m, runDir, launcher, snapshot, recorder, iters[m.id] ?? null, caps[m.id] ?? null),
+  );
+  return boundedAll(tasks, Math.min(memberNodes.length, MAX_PARALLEL)); // first reject aborts
+}
+
 export async function run(
   loopPath: string,
   runDir: string | null = null,
@@ -440,9 +511,42 @@ export async function run(
     while (state.cursor !== null) {
       const cur: string = state.cursor;
       if (cur.startsWith(GROUP_PREFIX)) {
-        // Parallel-group execution lands in Phase 3; a non-group loop never
-        // produces a GROUP cursor, so the sequential walk never reaches here.
-        throw new RunError(`parallel group step ${cur} is not supported by this build`);
+        const name = cur.slice(GROUP_PREFIX.length);
+        const memberNodes = members(graph, name).map((m) => graph.nodes.get(m)!);
+        const iters: Record<string, number> = {};
+        const caps: Record<string, number> = {};
+        for (const m of memberNodes) {
+          const [it, cp] = position(m.id);
+          if (it !== null) {
+            iters[m.id] = it;
+            caps[m.id] = cp!;
+          }
+        }
+        currentNode = null; // a group abort is structural, not one member's
+        ranAny = true;
+        for (const [nid, sid] of await runGroup(
+          graph,
+          memberNodes,
+          dir,
+          launcher,
+          state.sessions,
+          recorder,
+          iters,
+          caps,
+        )) {
+          state.sessions[nid] = sid;
+          state.steps.push(nid);
+        }
+        if (!state.groups_done.includes(name)) {
+          state.groups_done.push(name);
+        }
+        const join = groupJoin(
+          graph,
+          memberNodes.map((m) => m.id),
+        );
+        state.cursor = join ? maybeGroup(graph, join, state) : null;
+        saveState(dir, state);
+        continue;
       }
 
       if (graph.isTerminal(cur)) {
