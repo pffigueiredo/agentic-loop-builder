@@ -1,7 +1,7 @@
 {
   "name": "loop-builder",
-  "version": "0.1.0",
-  "description": "Author, validate, run, and watch multi-step agent orchestrations (sequence, parallel, bounded loops) as one Mermaid-in-markdown loop.md.",
+  "version": "0.2.0",
+  "description": "Author, validate, run, and watch multi-step agent orchestrations (sequence, parallel, bounded loops) as one Mermaid-in-markdown loop.md. Requires Bun on PATH (no Python).",
   "author": {
     "name": "Pedro Figueiredo",
     "email": "pedro.figueiredo@databricks.com"
