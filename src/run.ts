@@ -261,7 +261,7 @@ function maybeGroup(graph: Graph, nodeId: string | null, state: State): string |
 
 // --- run-folder state --------------------------------------------------------
 
-function defaultRunDir(loopPath: string): string {
+export function defaultRunDir(loopPath: string): string {
   const abs = resolve(loopPath);
   return join(dirname(abs), ".loop-builder", parse(abs).name);
 }

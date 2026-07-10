@@ -11,14 +11,14 @@ Watch a `loop.md` run live: read the run folder that `loop-builder:run` writes a
 
 ## Execution
 
-Run with a **Python 3.8+** interpreter (the repo's `python3` if it is 3.8+, otherwise `python3.8`). Point it at the same loop you are running, or at the run folder directly:
+Requires **Bun on PATH**. Point it at the same loop you are running, or at the run folder directly:
 
 ```bash
-python3.8 ${CLAUDE_PLUGIN_ROOT}/scripts/view_loop.py <path/to/loop.md>
+bun ${CLAUDE_PLUGIN_ROOT}/src/cli.ts view <path/to/loop.md>
 ```
 
 ```bash
-python3.8 ${CLAUDE_PLUGIN_ROOT}/scripts/view_loop.py --run-dir .loop-builder/<loop-stem>
+bun ${CLAUDE_PLUGIN_ROOT}/src/cli.ts view --run-dir .loop-builder/<loop-stem>
 ```
 
 - A loop path resolves to that loop's default run folder (`.loop-builder/<loop-stem>/` next to the loop), the same one `loop-builder:run` writes to. Pass `--run-dir` when the run used a custom folder.
