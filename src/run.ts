@@ -431,6 +431,13 @@ async function runNode(
 // more than `limit` run at once; results keep task order. The first rejection
 // propagates (like Promise.all and Python's `future.result()`); in-flight siblings
 // keep running rather than being aborted. Hand-rolled — no p-limit dependency.
+//
+// Await semantics differ slightly from Python's `ThreadPoolExecutor` context
+// manager: there, `shutdown(wait=True)` joins every sibling before the first
+// exception surfaces, so `failed` is emitted only after all members finish. Here
+// `Promise.all` rejects on the first rejection while siblings are still in flight,
+// so a sibling may still emit its `end` after `failed`. Immaterial to correctness —
+// the run is being torn down on this path either way — but not exact parity.
 function boundedAll<T>(tasks: (() => Promise<T>)[], limit: number): Promise<T[]> {
   const results: T[] = new Array(tasks.length);
   let cursor = 0;

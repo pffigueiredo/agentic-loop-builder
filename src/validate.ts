@@ -89,7 +89,7 @@ function hasCycle(graph: Graph): boolean {
 
 export function mainValidate(argv: string[]): number {
   if (argv.length !== 1) {
-    process.stderr.write("usage: validate_loop.py <path/to/loop.md>\n");
+    process.stderr.write("usage: validate <path/to/loop.md>\n");
     return 2;
   }
   const path = argv[0]!;
