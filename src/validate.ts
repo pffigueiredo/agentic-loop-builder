@@ -1,0 +1,131 @@
+// Deterministic pre-run check for a loop.md (zero-dependency; runs under Bun).
+//
+// Ported from scripts/validate_loop.py. Catches the ways a loop.md is unrunnable
+// before any session spawns: it doesn't parse, a loop has no stop-check or no cap,
+// an edge names no artifact, or a node that runs has no prompt. The exit-code
+// contract is preserved byte-for-byte: exit 0 + "OK" when runnable, exit 1 + a
+// problem list, exit 2 on usage/read error.
+
+import { readFileSync } from "node:fs";
+import { Graph, LoopParseError, countMermaidBlocks, parseLoop } from "./graph.ts";
+
+// Structural conformance against references/loop-format.md. Empty = runnable.
+export function checkLoop(graph: Graph): string[] {
+  const problems: string[] = [];
+  for (const [nid, node] of graph.nodes) {
+    if (graph.outEdges(nid).length > 0 && !node.prompt) {
+      problems.push(`node '${nid}' has outgoing edges but no prompt under ## Prompts`);
+    }
+  }
+  for (const edge of graph.edges) {
+    if (edge.artifacts.length === 0 && !graph.isTerminal(edge.dst)) {
+      problems.push(`edge ${edge.src} -> ${edge.dst} names no artifact`);
+    }
+  }
+  if (hasCycle(graph) && graph.loops.length === 0) {
+    problems.push(
+      'a loop has no stop-check — put an id{"... (stop after N)"} decision node on the cycle',
+    );
+  }
+  for (const loop of graph.loops) {
+    if (loop.cap < 1) {
+      problems.push(`stop-check '${loop.stopCheck}' is missing a '(stop after N)' cap`);
+    }
+    if (loop.exitEdge === null) {
+      problems.push(
+        `stop-check '${loop.stopCheck}' has no exit edge — the loop can never leave`,
+      );
+    }
+  }
+  const loopGates = new Set(graph.loops.map((loop) => loop.stopCheck));
+  for (const [nid, node] of graph.nodes) {
+    const outs = graph.outEdges(nid);
+    if (node.kind !== "decision" || outs.length <= 1 || loopGates.has(nid)) {
+      continue;
+    }
+    const groups = new Set(outs.map((e) => graph.nodes.get(e.dst)!.group));
+    const sameGroupFan = groups.size === 1 && !groups.has(null);
+    if (!sameGroupFan && !outs.every((e) => e.guard)) {
+      problems.push(
+        `decision '${nid}' branches to multiple targets but its edges carry no guard ` +
+          "(e.g. |yes: file.md|) to route by, and it is not a loop",
+      );
+    }
+  }
+  return problems;
+}
+
+function hasCycle(graph: Graph): boolean {
+  const WHITE = 0;
+  const GRAY = 1;
+  const BLACK = 2;
+  const color = new Map<string, number>();
+  for (const nid of graph.nodes.keys()) {
+    color.set(nid, WHITE);
+  }
+
+  const visit = (nid: string): boolean => {
+    color.set(nid, GRAY);
+    for (const edge of graph.outEdges(nid)) {
+      const nxt = color.get(edge.dst) ?? WHITE;
+      if (nxt === GRAY) {
+        return true;
+      }
+      if (nxt === WHITE && visit(edge.dst)) {
+        return true;
+      }
+    }
+    color.set(nid, BLACK);
+    return false;
+  };
+
+  for (const nid of [...graph.nodes.keys()]) {
+    if (color.get(nid) === WHITE && visit(nid)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function mainValidate(argv: string[]): number {
+  if (argv.length !== 1) {
+    process.stderr.write("usage: validate <path/to/loop.md>\n");
+    return 2;
+  }
+  const path = argv[0]!;
+  let text: string;
+  try {
+    text = readFileSync(path, { encoding: "utf-8" });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    process.stderr.write(`cannot read ${path}: ${msg}\n`);
+    return 2;
+  }
+  const blocks = countMermaidBlocks(text);
+  if (blocks > 1) {
+    process.stderr.write(
+      `FAIL: ${path} has ${blocks} \`\`\`mermaid blocks; expected exactly 1\n`,
+    );
+    return 1;
+  }
+  let graph: Graph;
+  try {
+    graph = parseLoop(text);
+  } catch (e) {
+    if (e instanceof LoopParseError) {
+      process.stderr.write(`FAIL: ${path} does not parse: ${e.message}\n`);
+      return 1;
+    }
+    throw e;
+  }
+  const problems = checkLoop(graph);
+  if (problems.length > 0) {
+    process.stderr.write(`FAIL: ${problems.length} problem(s) in ${path}:\n`);
+    for (const problem of problems) {
+      process.stderr.write("  - " + problem + "\n");
+    }
+    return 1;
+  }
+  process.stdout.write("OK\n");
+  return 0;
+}

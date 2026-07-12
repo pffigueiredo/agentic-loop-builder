@@ -15,7 +15,11 @@ A `loop.md` holds one Mermaid graph plus the prompt for every node. Each node ru
 
 See `references/loop-format.md` for the `loop.md` grammar, and `assets/example-loop.md` for a worked "review until clean" loop.
 
+## Requirements
+
+The one prerequisite is **Bun on PATH**. The commands run the TypeScript in `src/` directly via Bun (`bun ${CLAUDE_PLUGIN_ROOT}/src/cli.ts <subcommand>`) — no build step, no install, no compiled binary. The runtime is zero-dependency; `typescript` and `vitest` are dev-only dependencies used for typechecking and tests, never shipped or run by users.
+
 ## Notes
 
-- Scripts are stdlib-only Python 3; tests run directly (`python3 scripts/test_*.py`).
+- The runtime is zero-dependency TypeScript under `src/`; tests run with `bun run test` (typecheck with `bun run typecheck`).
 - A node inherits the repo's `CLAUDE.md` and skills (it runs as a normal `claude -p` session), so the same `loop.md` adapts to whatever repo it runs in.

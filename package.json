@@ -1,0 +1,16 @@
+{
+  "name": "agentic-loop-builder",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Deterministic loop-builder runtime (TypeScript, run directly with Bun).",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.14",
+    "typescript": "5",
+    "vitest": "3"
+  }
+}

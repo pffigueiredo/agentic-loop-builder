@@ -16,9 +16,9 @@ Turn the user's plain-text description (`$ARGUMENTS`) into a `loop.md` — a Mer
    - "Do X until Y" → a loop: a back-edge through a stop-check `id{"... (stop after N)"}` whose prompt ends its reply with `CONTINUE` or `STOP`. Always set a cap.
    - "Do X and Y at the same time" → put the independent nodes in a `subgraph ... end` and join them at a downstream node.
 3. Write the `loop.md` to the path the user names, or `./loop.md` by default.
-4. Validate and repair until it passes:
+4. Validate and repair until it passes (requires **Bun on PATH**):
    ```bash
-   python3.8 ${CLAUDE_PLUGIN_ROOT}/scripts/validate_loop.py <the loop.md you wrote>
+   bun ${CLAUDE_PLUGIN_ROOT}/src/cli.ts validate <the loop.md you wrote>
    ```
    If it reports problems, fix the `loop.md` and re-run until it prints `OK`.
 5. Show the user the result. They can redline it, then `loop-builder:run` it (try `--dry-run` first).
