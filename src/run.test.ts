@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import type { LaunchResult, LaunchSpec, Launcher } from "./run.ts";
+import type { LaunchResult, LaunchSpec, Launcher, Session, SessionMode } from "./run.ts";
 import { RunError, run } from "./run.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -208,7 +208,9 @@ write p2.md
 `;
 
 class FakeLauncher {
-  calls: LaunchSpec[] = [];
+  opens: SessionMode[] = []; // one entry per session opened
+  calls: LaunchSpec[] = []; // every turn's spec, across all sessions
+  closed = 0; // count of close() calls
   private verdicts: Record<string, string[]>;
   private skip: Set<string>;
 
@@ -217,7 +219,7 @@ class FakeLauncher {
     this.skip = new Set(skipOutputs);
   }
 
-  launcher: Launcher = async (spec: LaunchSpec): Promise<LaunchResult> => {
+  private takeTurn(spec: LaunchSpec): LaunchResult {
     if (!this.skip.has(spec.nodeId)) {
       for (const p of spec.outputPaths) {
         mkdirSync(dirname(p), { recursive: true });
@@ -229,6 +231,16 @@ class FakeLauncher {
     const queue = this.verdicts[spec.nodeId];
     const text = queue && queue.length > 0 ? queue.shift()! : "";
     return { resultText: text, sessionId: `sid-${spec.nodeId}-${n}` };
+  }
+
+  launcher: Launcher = ({ mode }: { mode: SessionMode }): Session => {
+    this.opens.push(mode);
+    return {
+      turn: async (spec: LaunchSpec): Promise<LaunchResult> => this.takeTurn(spec),
+      close: async (): Promise<void> => {
+        this.closed++;
+      },
+    };
   };
 
   ids(): string[] {
@@ -259,7 +271,7 @@ function progress(runDir: string): Record<string, unknown>[] {
 
 describe("TestU4Core", () => {
   test("dry run spawns nothing", async () => {
-    const explode: Launcher = async () => {
+    const explode: Launcher = () => {
       throw new Error("dry-run must not spawn");
     };
     const result = await run(EXAMPLE, null, explode, { dryRun: true });
@@ -276,6 +288,9 @@ describe("TestU4Core", () => {
     expect(fake.ids()).toEqual(["a", "b"]);
     const bInputs = fake.specFor("b").inputPaths.map((p) => basename(p));
     expect(bInputs).toContain("x.md");
+    // one multi-session open + close per node (behavior-identical proof)
+    expect(fake.opens.every((m) => m === "multi-session")).toBe(true);
+    expect(fake.closed).toBe(fake.ids().length);
   });
 
   test("shared resumes predecessor", async () => {
@@ -378,21 +393,27 @@ describe("TestProgressEvents", () => {
     const runDir = join(tmp, "run");
     const phasesAtCall: Record<string, string[]> = {};
     const fake = new FakeLauncher();
-    const probe: Launcher = async (spec) => {
-      const log = join(spec.runDir, ".progress.jsonl");
-      const phases: string[] = [];
-      if (existsSync(log)) {
-        for (const line of readFileSync(log, { encoding: "utf-8" }).split("\n")) {
-          if (line.trim()) {
-            const e = JSON.parse(line);
-            if (e.node === spec.nodeId) {
-              phases.push(e.phase);
+    const probe: Launcher = (opts) => {
+      const inner = fake.launcher(opts);
+      return {
+        turn: async (spec) => {
+          const log = join(spec.runDir, ".progress.jsonl");
+          const phases: string[] = [];
+          if (existsSync(log)) {
+            for (const line of readFileSync(log, { encoding: "utf-8" }).split("\n")) {
+              if (line.trim()) {
+                const e = JSON.parse(line);
+                if (e.node === spec.nodeId) {
+                  phases.push(e.phase);
+                }
+              }
             }
           }
-        }
-      }
-      phasesAtCall[spec.nodeId] = phases;
-      return fake.launcher(spec);
+          phasesAtCall[spec.nodeId] = phases;
+          return inner.turn(spec);
+        },
+        close: inner.close,
+      };
     };
     await run(loop, runDir, probe, { fresh: true });
     expect(phasesAtCall.a).toEqual(["start"]); // own start on disk, end not yet

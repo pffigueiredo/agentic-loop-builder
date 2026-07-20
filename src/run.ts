@@ -46,7 +46,20 @@ export interface LaunchResult {
   sessionId: string;
 }
 
-export type Launcher = (spec: LaunchSpec) => Promise<LaunchResult>;
+// How the engine reaches the model. "multi-session" is a fresh `claude -p` per
+// node (today's default); "single-session" is one live process shared across a
+// session block (Phase 3). Both flow through the same `Session` seam.
+export type SessionMode = "multi-session" | "single-session";
+
+// The engine↔launcher seam: the walk opens a Session, feeds it turns, and closes
+// it. A "multi-session" Session takes one turn then closes; a "single-session"
+// Session takes N turns across a block.
+export interface Session {
+  turn(spec: LaunchSpec): Promise<LaunchResult>;
+  close(): Promise<void>;
+}
+
+export type Launcher = (opts: { mode: SessionMode }) => Session;
 
 interface State {
   cursor: string | null; // node id, "GROUP:<name>", or null (done)
@@ -288,8 +301,9 @@ function saveState(runDir: string, state: State): void {
 
 // --- launcher ----------------------------------------------------------------
 
-// Spawn a real `claude -p` session for one node. Not exercised by unit tests.
-export const realLauncher: Launcher = async (spec) => {
+// Augment a node's prompt with run-folder wiring. Shared by both Session modes
+// so the two transports can never drift on how a turn is framed.
+function buildPrompt(spec: LaunchSpec): string {
   const lines = [spec.prompt, "", `Artifacts for this run live in: ${spec.runDir}.`];
   if (spec.inputPaths.length > 0) {
     lines.push("Read these input files: " + spec.inputPaths.join(", ") + ".");
@@ -297,28 +311,63 @@ export const realLauncher: Launcher = async (spec) => {
   if (spec.outputPaths.length > 0) {
     lines.push("Write your output to these file(s): " + spec.outputPaths.join(", ") + ".");
   }
-  const prompt = lines.join("\n");
-  const cli = process.env.LOOP_BUILDER_CLI ?? "claude";
-  const cmd = [cli, "-p", prompt, "--output-format", "json"];
-  if (spec.resumeSessionId) {
-    cmd.push("--resume", spec.resumeSessionId);
+  return lines.join("\n");
+}
+
+// Shape the CLI's JSON into the engine's LaunchResult. Shared by both modes.
+function toResult(json: { result?: string; session_id?: string }): LaunchResult {
+  return { resultText: json.result ?? "", sessionId: json.session_id ?? "" };
+}
+
+// A fresh `claude -p` process per turn (today's default). `turn` is the old
+// `realLauncher` body verbatim minus the two extracted helpers; `close` is a
+// no-op because the process has already exited. Not exercised by unit tests
+// (spawns a real CLI).
+class OneShotSession implements Session {
+  async turn(spec: LaunchSpec): Promise<LaunchResult> {
+    const prompt = buildPrompt(spec);
+    const cli = process.env.LOOP_BUILDER_CLI ?? "claude";
+    const cmd = [cli, "-p", prompt, "--output-format", "json"];
+    if (spec.resumeSessionId) {
+      cmd.push("--resume", spec.resumeSessionId);
+    }
+    // Bun.spawn reads the whole stdout stream (no 1 MB maxBuffer cap).
+    const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe" });
+    const stdout = await new Response(proc.stdout).text();
+    const stderr = await new Response(proc.stderr).text();
+    const code = await proc.exited;
+    if (code !== 0) {
+      throw new RunError(`\`${cli} -p\` failed for node '${spec.nodeId}': ${stderr.slice(0, 500)}`);
+    }
+    let data: { result?: string; session_id?: string };
+    try {
+      data = JSON.parse(stdout);
+    } catch (e) {
+      throw new RunError(`node '${spec.nodeId}': could not parse \`${cli} -p\` JSON output: ${e}`);
+    }
+    return toResult(data);
   }
-  // Bun.spawn reads the whole stdout stream (no 1 MB maxBuffer cap).
-  const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe" });
-  const stdout = await new Response(proc.stdout).text();
-  const stderr = await new Response(proc.stderr).text();
-  const code = await proc.exited;
-  if (code !== 0) {
-    throw new RunError(`\`${cli} -p\` failed for node '${spec.nodeId}': ${stderr.slice(0, 500)}`);
+
+  async close(): Promise<void> {}
+}
+
+// One live `claude` process kept alive across a session block, fed one turn per
+// member node. Real body lands in Phase 3; this stub only makes the factory
+// type-check. Not exercised by unit tests (spawns a real CLI).
+class PersistentSession implements Session {
+  async turn(_spec: LaunchSpec): Promise<LaunchResult> {
+    throw new RunError("PersistentSession.turn not implemented (lands in Phase 3)");
   }
-  let data: { result?: string; session_id?: string };
-  try {
-    data = JSON.parse(stdout);
-  } catch (e) {
-    throw new RunError(`node '${spec.nodeId}': could not parse \`${cli} -p\` JSON output: ${e}`);
+
+  async close(): Promise<void> {
+    throw new RunError("PersistentSession.close not implemented (lands in Phase 3)");
   }
-  return { resultText: data.result ?? "", sessionId: data.session_id ?? "" };
-};
+}
+
+// The real seam: a Session factory keyed on mode. Not exercised by unit tests —
+// its two Session classes spawn a real CLI. Tests inject a fake factory.
+export const realLauncher: Launcher = ({ mode }) =>
+  mode === "single-session" ? new PersistentSession() : new OneShotSession();
 
 // --- plan (dry-run) ----------------------------------------------------------
 
@@ -397,7 +446,7 @@ async function runNode(
   graph: Graph,
   node: Node,
   runDir: string,
-  launcher: Launcher,
+  session: Session,
   sessions: Record<string, string>,
   recorder: ProgressLog | null,
   iter: number | null,
@@ -415,7 +464,7 @@ async function runNode(
   if (recorder !== null) {
     await recorder.start(node.id, node.group, iter, cap); // before the blocking call (R1)
   }
-  const result = await launcher(spec);
+  const result = await session.turn(spec);
   const missing = newOutputs.filter((o) => !existsSync(join(runDir, o)));
   if (missing.length > 0) {
     const list = missing.map((m) => `'${m}'`).join(", ");
@@ -466,16 +515,25 @@ async function runGroup(
   iters: Record<string, number>,
   caps: Record<string, number>,
 ): Promise<[string, string, string][]> {
+  // Each member runs in its own fresh multi-session — one open/turn/close per
+  // member, exactly as today.
+  const runMember = async (
+    m: Node,
+    ss: Record<string, string>,
+  ): Promise<[string, string, string]> => {
+    const session = launcher({ mode: "multi-session" });
+    try {
+      return await runNode(graph, m, runDir, session, ss, recorder, iters[m.id] ?? null, caps[m.id] ?? null);
+    } finally {
+      await session.close();
+    }
+  };
   if (memberNodes.length === 1) {
-    const m = memberNodes[0]!;
-    return [
-      await runNode(graph, m, runDir, launcher, sessions, recorder, iters[m.id] ?? null, caps[m.id] ?? null),
-    ];
+    return [await runMember(memberNodes[0]!, sessions)];
   }
   const snapshot = { ...sessions };
   const tasks = memberNodes.map(
-    (m) => (): Promise<[string, string, string]> =>
-      runNode(graph, m, runDir, launcher, snapshot, recorder, iters[m.id] ?? null, caps[m.id] ?? null),
+    (m) => (): Promise<[string, string, string]> => runMember(m, snapshot),
   );
   return boundedAll(tasks, Math.min(memberNodes.length, MAX_PARALLEL)); // first reject aborts
 }
@@ -566,16 +624,13 @@ export async function run(
       const [it, cp] = position(node.id);
       currentNode = node.id;
       ranAny = true;
-      const [nid, sid, text] = await runNode(
-        graph,
-        node,
-        dir,
-        launcher,
-        state.sessions,
-        recorder,
-        it,
-        cp,
-      );
+      const session = launcher({ mode: "multi-session" });
+      let nid: string, sid: string, text: string;
+      try {
+        [nid, sid, text] = await runNode(graph, node, dir, session, state.sessions, recorder, it, cp);
+      } finally {
+        await session.close();
+      }
       currentNode = null; // node ran cleanly; a routing abort below is structural
       state.sessions[nid] = sid;
       state.steps.push(nid);
