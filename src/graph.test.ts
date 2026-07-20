@@ -96,6 +96,52 @@ do s
 read y.md; CONTINUE or STOP
 `;
 
+const SESSION_BLOCK = `# t
+\`\`\`mermaid
+flowchart TD
+    subgraph debug [debug]
+        symptom["symptom"] -->|s.md| conclusive{"conclusive? (stop after 3)"}
+        conclusive -->|no: s.md| symptom
+        conclusive -->|yes: s.md| out["done"]
+    end
+    classDef session fill:#fef3c7,stroke:#f59e0b,stroke-dasharray:4 4;
+    class debug session
+\`\`\`
+## Prompts
+### symptom
+gather the symptom; write s.md
+### conclusive
+read s.md; end CONTINUE or STOP
+`;
+
+describe("TestSessionBlock", () => {
+  test("class X session sets group kind", () => {
+    const g = parseLoop(SESSION_BLOCK);
+    expect(g.groupKind.get("debug")).toBe("session");
+  });
+
+  test("plain subgraph stays parallel", () => {
+    const g = parseLoop(PARALLEL);
+    expect(g.groupKind.get("checks")).toBe("parallel");
+  });
+
+  test("loop inside a session block still derives", () => {
+    const g = parseLoop(SESSION_BLOCK);
+    expect(g.loops.length).toBe(1);
+    const loop = g.loops[0]!;
+    expect(loop.stopCheck).toBe("conclusive");
+    expect(loop.cap).toBe(3);
+    expect(loop.continueEdge.dst).toBe("symptom");
+    expect(loop.exitEdge!.dst).toBe("out");
+  });
+
+  test("members still assigned to the group", () => {
+    const g = parseLoop(SESSION_BLOCK);
+    expect(g.nodes.get("symptom")!.group).toBe("debug");
+    expect(g.nodes.get("conclusive")!.group).toBe("debug");
+  });
+});
+
 describe("TestSequence", () => {
   test("nodes and edge artifact", () => {
     const g = parseLoop(SEQUENCE);

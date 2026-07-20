@@ -11,7 +11,8 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import type { LaunchResult, LaunchSpec, Launcher, Session, SessionMode } from "./run.ts";
-import { RunError, run } from "./run.ts";
+import { RunError, cursorInsideSession, run, sessionBlockOf } from "./run.ts";
+import { parseLoop } from "./graph.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const EXAMPLE = resolve(HERE, "..", "assets", "example-loop.md");
@@ -205,6 +206,24 @@ flowchart TD
 write p1.md
 ### p2
 write p2.md
+`;
+
+const SESSION_BLOCK = `# t
+\`\`\`mermaid
+flowchart TD
+    subgraph debug [debug]
+        symptom["symptom"] -->|s.md| conclusive{"conclusive? (stop after 3)"}
+        conclusive -->|no: s.md| symptom
+        conclusive -->|yes: s.md| out["done"]
+    end
+    classDef session fill:#fef3c7,stroke:#f59e0b,stroke-dasharray:4 4;
+    class debug session
+\`\`\`
+## Prompts
+### symptom
+gather the symptom; write s.md
+### conclusive
+read s.md; end CONTINUE or STOP
 `;
 
 class FakeLauncher {
@@ -576,6 +595,47 @@ describe("TestProgressEvents", () => {
 
 // BRANCH's YES fans into a parallel subgraph (review + effect) that joins at
 // report — a forward branch feeding a parallel group, now supported in Phase 3.
+describe("TestSessionBlockStatic", () => {
+  test("sessionBlockOf returns the enclosing session block", () => {
+    const g = parseLoop(SESSION_BLOCK);
+    expect(sessionBlockOf(g, "symptom")).toBe("debug");
+    expect(sessionBlockOf(g, "conclusive")).toBe("debug");
+    // `out` is the terminal outside the session block's execution
+    expect(sessionBlockOf(g, "out")).toBe("debug"); // declared inside the subgraph
+  });
+
+  test("sessionBlockOf is null outside any session block", () => {
+    const g = parseLoop(SEQ);
+    expect(sessionBlockOf(g, "a")).toBeNull();
+    expect(sessionBlockOf(g, "b")).toBeNull();
+  });
+
+  test("parallel group members are not session blocks", () => {
+    const g = parseLoop(PARALLEL_RUN);
+    expect(sessionBlockOf(g, "lint")).toBeNull();
+    expect(sessionBlockOf(g, "types")).toBeNull();
+  });
+
+  test("cursorInsideSession true for a block member, false for GROUP/null", () => {
+    const g = parseLoop(SESSION_BLOCK);
+    expect(cursorInsideSession(g, "symptom")).toBe(true);
+    expect(cursorInsideSession(g, null)).toBe(false);
+    expect(cursorInsideSession(g, "GROUP:debug")).toBe(false);
+    const seq = parseLoop(SEQ);
+    expect(cursorInsideSession(seq, "a")).toBe(false);
+  });
+
+  test("dry-run shows session:<name> for block members", async () => {
+    const loop = writeLoop(SESSION_BLOCK);
+    const result = await run(loop, join(tmp, "run"), new FakeLauncher().launcher, {
+      dryRun: true,
+    });
+    const rows = result.plan!;
+    expect(rows.find((r) => r.node === "symptom")!.session).toBe("session:debug");
+    expect(rows.find((r) => r.node === "conclusive")!.session).toBe("session:debug");
+  });
+});
+
 describe("TestForwardBranchIntoGroup", () => {
   test("yes runs the review group then the join", async () => {
     const loop = writeLoop(BRANCH);

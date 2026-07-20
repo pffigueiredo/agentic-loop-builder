@@ -162,6 +162,27 @@ function members(graph: Graph, group: string): string[] {
   return graph.groups.get(group) ?? [];
 }
 
+// The enclosing `session` block for a plain node id, or null. A node's `group` is
+// its innermost subgraph; it names a session block only when that group's kind is
+// "session". Mirrors loopFor/maybeGroup: a pure lookup off the graph.
+export function sessionBlockOf(graph: Graph, nodeId: string): string | null {
+  const node = graph.nodes.get(nodeId);
+  if (node === undefined || node.group === null) {
+    return null;
+  }
+  return graph.groupKind.get(node.group) === "session" ? node.group : null;
+}
+
+// True when the cursor is a plain node id sitting inside a session block. A
+// GROUP:<name> cursor is never inside a session block — parallel and session are
+// mutually exclusive (validate rejects a parallel group nested in a session).
+export function cursorInsideSession(graph: Graph, cursor: string | null): boolean {
+  if (cursor === null || cursor.startsWith(GROUP_PREFIX)) {
+    return false;
+  }
+  return sessionBlockOf(graph, cursor) !== null;
+}
+
 // The single node a parallel group fans into (v1 supports exactly one join).
 function groupJoin(graph: Graph, memberIds: string[]): string | null {
   const memberSet = new Set(memberIds);
@@ -386,13 +407,14 @@ export function plan(graph: Graph): PlanRow[] {
       });
       continue;
     }
+    const block = sessionBlockOf(graph, nid);
     rows.push({
       node: nid,
       kind: node.kind,
       desc: node.description,
       reads: edgeArtifacts(graph.inEdges(nid)),
       writes: expectedNewOutputs(graph, node),
-      session: node.shared ? "shared" : "fresh",
+      session: block ? `session:${block}` : node.shared ? "shared" : "fresh",
       group: node.group,
     });
   }
@@ -433,7 +455,8 @@ function printPlan(graph: Graph, runDir: string): RunResult {
     }
   }
   for (const [name, memberIds] of graph.groups) {
-    out(`  parallel group ${name}: ${memberIds.join(", ")}`);
+    const label = graph.groupKind.get(name) === "session" ? "session block" : "parallel group";
+    out(`  ${label} ${name}: ${memberIds.join(", ")}`);
   }
   return { plan: rows, run_dir: runDir };
 }

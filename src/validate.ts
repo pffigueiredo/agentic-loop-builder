@@ -37,6 +37,26 @@ export function checkLoop(graph: Graph): string[] {
       );
     }
   }
+  // A session block runs its members as turns of one live session, so it cannot
+  // contain a parallel group (concurrent members can't be sequential turns). Both
+  // are subgraphs, so this is a nesting check: a parallel group whose ancestry
+  // reaches a session block is rejected. Forks/loops inside a block stay allowed.
+  for (const [name, kind] of graph.groupKind) {
+    if (kind !== "parallel") {
+      continue;
+    }
+    let parent = graph.groupParent.get(name) ?? null;
+    while (parent !== null) {
+      if (graph.groupKind.get(parent) === "session") {
+        problems.push(
+          `parallel group '${name}' is nested inside session block '${parent}' — ` +
+            "a session block runs its members as turns of one session and cannot contain a parallel group",
+        );
+        break;
+      }
+      parent = graph.groupParent.get(parent) ?? null;
+    }
+  }
   const loopGates = new Set(graph.loops.map((loop) => loop.stopCheck));
   for (const [nid, node] of graph.nodes) {
     const outs = graph.outEdges(nid);
