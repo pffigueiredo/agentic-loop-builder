@@ -383,9 +383,12 @@ class OneShotSession implements Session {
 // live process already holds the block's context. Not exercised by unit tests
 // (spawns a real CLI), like OneShotSession.
 class PersistentSession implements Session {
+  static readonly #STDERR_TAIL_MAX = 4096; // keep only the last few KB of stderr for diagnostics
+
   #proc: Bun.Subprocess<"pipe", "pipe", "pipe"> | null = null;
   #stdout: AsyncIterator<Uint8Array> | null = null;
   #buf = "";
+  #stderrTail = ""; // last #STDERR_TAIL_MAX chars, drained concurrently to quote in errors
   readonly #decoder = new TextDecoder();
 
   async turn(spec: LaunchSpec): Promise<LaunchResult> {
@@ -398,6 +401,11 @@ class PersistentSession implements Session {
         { stdin: "pipe", stdout: "pipe", stderr: "pipe" },
       );
       this.#stdout = this.#proc.stdout[Symbol.asyncIterator]();
+      // Drain stderr concurrently: an undrained pipe fills its OS buffer and
+      // deadlocks the child (it blocks on the stderr write while we await a
+      // stdout line that never comes). Keep the tail so a "stream ended" abort
+      // — e.g. the `--verbose` startup error — can quote the actual cause.
+      void this.#drainStderr(this.#proc.stderr);
     }
     // Send the node's prompt as one user turn on the live conversation.
     const msg = {
@@ -417,7 +425,9 @@ class PersistentSession implements Session {
       if (nl === -1) {
         const { value, done } = await this.#stdout!.next();
         if (done) {
-          throw new RunError(`node '${nodeId}': \`claude\` stream ended before a result line`);
+          const tail = this.#stderrTail.trim();
+          const detail = tail ? `: ${tail.slice(-500)}` : "";
+          throw new RunError(`node '${nodeId}': \`claude\` stream ended before a result line${detail}`);
         }
         this.#buf += this.#decoder.decode(value, { stream: true });
         continue;
@@ -436,6 +446,22 @@ class PersistentSession implements Session {
       if (event.type === "result") {
         return event;
       }
+    }
+  }
+
+  // Read stderr to completion, keeping only the last #STDERR_TAIL_MAX chars. Runs
+  // detached (no await in turn) purely to keep the pipe from filling; the tail is
+  // read only if a turn aborts.
+  async #drainStderr(stream: ReadableStream<Uint8Array>): Promise<void> {
+    const decoder = new TextDecoder();
+    try {
+      for await (const chunk of stream) {
+        this.#stderrTail = (this.#stderrTail + decoder.decode(chunk, { stream: true })).slice(
+          -PersistentSession.#STDERR_TAIL_MAX,
+        );
+      }
+    } catch {
+      // stream torn down on close; nothing left to drain
     }
   }
 
