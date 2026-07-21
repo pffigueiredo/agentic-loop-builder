@@ -391,8 +391,10 @@ class PersistentSession implements Session {
   async turn(spec: LaunchSpec): Promise<LaunchResult> {
     if (this.#proc === null) {
       const cli = process.env.LOOP_BUILDER_CLI ?? "claude";
+      // `--verbose` is required: `claude -p --output-format stream-json` errors
+      // out ("requires --verbose") and closes stdout before any result line.
       this.#proc = Bun.spawn(
-        [cli, "-p", "--input-format", "stream-json", "--output-format", "stream-json"],
+        [cli, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"],
         { stdin: "pipe", stdout: "pipe", stderr: "pipe" },
       );
       this.#stdout = this.#proc.stdout[Symbol.asyncIterator]();
