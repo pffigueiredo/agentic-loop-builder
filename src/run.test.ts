@@ -226,9 +226,59 @@ gather the symptom; write s.md
 read s.md; end CONTINUE or STOP
 `;
 
+// A session-block loop whose exit edge leaves the block for a plain node, so the
+// single-session must close at the block boundary and `report` runs fresh.
+const SESSION_THEN_NODE = `# t
+\`\`\`mermaid
+flowchart TD
+    subgraph debug [debug]
+        symptom["symptom"] -->|s.md| conclusive{"conclusive? (stop after 3)"}
+        conclusive -->|no: s.md| symptom
+    end
+    conclusive -->|yes: s.md| report["report"]
+    report -->|r.md| done["done"]
+    classDef session fill:#fef3c7,stroke:#f59e0b,stroke-dasharray:4 4;
+    class debug session
+\`\`\`
+## Prompts
+### symptom
+gather the symptom; write s.md
+### conclusive
+read s.md; end CONTINUE or STOP
+### report
+read s.md; write r.md
+`;
+
+// A guarded fork inside a session block: the driver feeds only the chosen branch
+// as the next turn on the one live session; the other branch never runs.
+const SESSION_FORK = `# t
+\`\`\`mermaid
+flowchart TD
+    subgraph work [work]
+        begin["begin"] -->|b.md| gate{"go?"}
+        gate -->|yes: b.md| left["left"]
+        gate -->|no: b.md| right["right"]
+    end
+    left -->|l.md| done["done"]
+    right -->|r.md| done
+    classDef session fill:#fef3c7,stroke:#f59e0b,stroke-dasharray:4 4;
+    class work session
+\`\`\`
+## Prompts
+### begin
+write b.md
+### gate
+read b.md; end YES or NO
+### left
+write l.md
+### right
+write r.md
+`;
+
 class FakeLauncher {
   opens: SessionMode[] = []; // one entry per session opened
   calls: LaunchSpec[] = []; // every turn's spec, across all sessions
+  turnSession: number[] = []; // per turn: index (into opens) of the session that took it
   closed = 0; // count of close() calls
   private verdicts: Record<string, string[]>;
   private skip: Set<string>;
@@ -238,7 +288,7 @@ class FakeLauncher {
     this.skip = new Set(skipOutputs);
   }
 
-  private takeTurn(spec: LaunchSpec): LaunchResult {
+  private takeTurn(spec: LaunchSpec, sessionIdx: number): LaunchResult {
     if (!this.skip.has(spec.nodeId)) {
       for (const p of spec.outputPaths) {
         mkdirSync(dirname(p), { recursive: true });
@@ -246,6 +296,7 @@ class FakeLauncher {
       }
     }
     this.calls.push(spec);
+    this.turnSession.push(sessionIdx);
     const n = this.calls.length;
     const queue = this.verdicts[spec.nodeId];
     const text = queue && queue.length > 0 ? queue.shift()! : "";
@@ -253,14 +304,20 @@ class FakeLauncher {
   }
 
   launcher: Launcher = ({ mode }: { mode: SessionMode }): Session => {
+    const sessionIdx = this.opens.length;
     this.opens.push(mode);
     return {
-      turn: async (spec: LaunchSpec): Promise<LaunchResult> => this.takeTurn(spec),
+      turn: async (spec: LaunchSpec): Promise<LaunchResult> => this.takeTurn(spec, sessionIdx),
       close: async (): Promise<void> => {
         this.closed++;
       },
     };
   };
+
+  // The session index each of a node's turns ran on (one entry per turn).
+  sessionsFor(nodeId: string): number[] {
+    return this.calls.map((c, i) => [c, i] as const).filter(([c]) => c.nodeId === nodeId).map(([, i]) => this.turnSession[i]!);
+  }
 
   ids(): string[] {
     return this.calls.map((c) => c.nodeId);
@@ -403,6 +460,9 @@ describe("TestU6Parallel", () => {
       .inputPaths.map((p) => basename(p))
       .sort();
     expect(sumInputs).toEqual(["lint.md", "types.md"]);
+    // parallel members + the join are each a fresh multi-session; no single-session
+    expect(fake.opens.every((m) => m === "multi-session")).toBe(true);
+    expect(fake.closed).toBe(fake.ids().length);
   });
 });
 
@@ -633,6 +693,76 @@ describe("TestSessionBlockStatic", () => {
     const rows = result.plan!;
     expect(rows.find((r) => r.node === "symptom")!.session).toBe("session:debug");
     expect(rows.find((r) => r.node === "conclusive")!.session).toBe("session:debug");
+  });
+});
+
+describe("TestSessionBlockRun", () => {
+  test("block runs as ONE single-session across every turn", async () => {
+    const loop = writeLoop(SESSION_BLOCK);
+    const fake = new FakeLauncher({ conclusive: ["CONTINUE", "CONTINUE", "STOP"] });
+    await run(loop, join(tmp, "run"), fake.launcher, { fresh: true });
+    // exactly one single-session opened, and no fresh multi-session anywhere
+    expect(fake.opens.filter((m) => m === "single-session").length).toBe(1);
+    expect(fake.opens.includes("multi-session")).toBe(false);
+    // every member turn ran on that one session (index 0)
+    expect(fake.sessionsFor("symptom").every((i) => i === 0)).toBe(true);
+    expect(fake.sessionsFor("conclusive").every((i) => i === 0)).toBe(true);
+    // one close for the whole block, at the walk's end
+    expect(fake.closed).toBe(1);
+  });
+
+  test("loop inside a block re-feeds turns, capped", async () => {
+    const loop = writeLoop(SESSION_BLOCK); // cap 3
+    const fake = new FakeLauncher({ conclusive: Array(10).fill("CONTINUE") });
+    await run(loop, join(tmp, "run"), fake.launcher, { fresh: true });
+    const ids = fake.ids();
+    // initial + cap(3) loop-backs, all as turns of the same session
+    expect(ids.filter((i) => i === "symptom").length).toBe(4);
+    expect(ids.filter((i) => i === "conclusive").length).toBe(4);
+    expect(fake.opens.filter((m) => m === "single-session").length).toBe(1);
+    expect(fake.sessionsFor("symptom").every((i) => i === 0)).toBe(true);
+  });
+
+  test("block closes when the cursor leaves it (loop exit to a fresh node)", async () => {
+    const loop = writeLoop(SESSION_THEN_NODE);
+    const fake = new FakeLauncher({ conclusive: ["STOP"] });
+    await run(loop, join(tmp, "run"), fake.launcher, { fresh: true });
+    // first session is the block's single-session; report runs on a later fresh one
+    expect(fake.opens[0]).toBe("single-session");
+    expect(fake.sessionsFor("symptom").every((i) => i === 0)).toBe(true);
+    expect(fake.sessionsFor("conclusive").every((i) => i === 0)).toBe(true);
+    expect(fake.opens[1]).toBe("multi-session");
+    expect(fake.sessionsFor("report")).toEqual([1]);
+    // block session closed at the boundary + the fresh report session closed after it
+    expect(fake.closed).toBe(2);
+  });
+
+  test("fork inside a block feeds only the chosen branch as the next turn", async () => {
+    const loop = writeLoop(SESSION_FORK);
+    const fake = new FakeLauncher({ gate: ["YES"] });
+    await run(loop, join(tmp, "run"), fake.launcher, { fresh: true });
+    const ids = fake.ids();
+    expect(ids).toEqual(["begin", "gate", "left"]); // only the yes branch ran
+    expect(ids).not.toContain("right");
+    // all three turns rode the one live session
+    expect(fake.opens.filter((m) => m === "single-session").length).toBe(1);
+    expect(fake.opens.includes("multi-session")).toBe(false);
+    expect(fake.turnSession.every((i) => i === 0)).toBe(true);
+    expect(fake.closed).toBe(1);
+  });
+
+  test("interrupted block re-runs from its first node", async () => {
+    const loop = writeLoop(SESSION_FORK);
+    const runDir = join(tmp, "run");
+    // `begin` fails to write b.md, aborting mid-block before any boundary checkpoint
+    const crash = new FakeLauncher({ gate: ["YES"] }, ["begin"]);
+    await expect(run(loop, runDir, crash.launcher, { fresh: true })).rejects.toBeInstanceOf(RunError);
+    // block-atomic: nothing was checkpointed while the cursor sat inside the block
+    expect(existsSync(join(runDir, ".state.json"))).toBe(false);
+    // resume (not fresh) re-runs the block from its entry
+    const resume = new FakeLauncher({ gate: ["YES"] });
+    await run(loop, runDir, resume.launcher);
+    expect(resume.ids()[0]).toBe("begin");
   });
 });
 
