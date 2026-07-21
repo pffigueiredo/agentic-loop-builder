@@ -61,6 +61,31 @@ flowchart TD
 
 `summarize` becomes ready only when every incoming artifact (`lint.md`, `types.md`) exists, and is handed both.
 
+## Session blocks
+
+A **session block** runs a stretch of nodes as successive turns of **one** live `claude` session, instead of a fresh `claude -p` process per node. The CLI boot + CLAUDE.md/skills/MCP load is paid once for the whole block. This is the opt-in mode for **light, sequential glue** — short steps that mostly chain off the previous one; per-node fresh runs stay the default for heavy, context-hungry work.
+
+A session block is a `subgraph` tagged with a `class <name> session` line, so it renders as a bounded box in any Mermaid viewer while the parser keys on the marker:
+
+```mermaid
+flowchart TD
+    subgraph debug [debug]
+        symptom["symptom"] -->|s.md| conclusive{"conclusive? (stop after 3)"}
+        conclusive -->|no: s.md| symptom
+        conclusive -->|yes: s.md| out["done"]
+    end
+    classDef session fill:#fef3c7,stroke:#f59e0b,stroke-dasharray:4 4;
+    class debug session
+```
+
+- The `classDef session fill:#fef3c7,stroke:#f59e0b,stroke-dasharray:4 4;` gives the block a distinct **amber, dashed** box; a strict monochrome renderer still shows the box and the member labels, so "these steps share one session" reads either way.
+- Every node inside the block runs as a turn of the **same session**.
+- **Forks and loops are allowed inside a block** — the block changes only *who executes the turns*, not *who routes*. The driver still picks a fork's branch and counts a loop's iterations against the cap, feeding the chosen node to the open session as the next turn.
+- A **parallel `subgraph` may not be nested inside a session block** — concurrent members can't run as sequential turns of one session. `validate` rejects that combination.
+- **Atomic resume:** the resumable unit is the whole block. An interrupted block re-runs from its **first node** in a new session; `.state.json` is not checkpointed until the cursor leaves the block. The tradeoff: a block wrapping an entire loop re-runs finished iterations on the rare interrupted resume — keep a block small if that re-work matters.
+
+A session block is a **distinct construct** from a parallel `subgraph` (untagged subgraphs keep their parallel meaning). `run --dry-run` shows a block member's session column as `session:<name>`.
+
 ## Loops
 
 A **back-edge** (an edge whose target is an earlier node) forms a loop. Every loop must pass through a **stop-check** node:

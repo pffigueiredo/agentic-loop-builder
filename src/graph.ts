@@ -59,6 +59,8 @@ export class Graph {
   nodes: Map<string, Node> = new Map();
   edges: Edge[] = [];
   groups: Map<string, string[]> = new Map(); // subgraph -> node ids
+  groupKind: Map<string, "parallel" | "session"> = new Map(); // how a group's members execute; default "parallel"
+  groupParent: Map<string, string | null> = new Map(); // subgraph -> enclosing subgraph (for nesting checks)
   loops: Loop[] = [];
 
   outEdges(nodeId: string): Edge[] {
@@ -224,9 +226,16 @@ function parseMermaid(body: string): Graph {
     const sub = /^\s*subgraph\s+(\S+)/.exec(line);
     if (sub) {
       const name = sub[1]!.trim().replace(/^"|"$/g, "");
+      const parent = groupStack.length > 0 ? groupStack[groupStack.length - 1]! : null;
       groupStack.push(name);
       if (!graph.groups.has(name)) {
         graph.groups.set(name, []);
+      }
+      if (!graph.groupKind.has(name)) {
+        graph.groupKind.set(name, "parallel"); // default; a `class <name> session` line upgrades it
+      }
+      if (!graph.groupParent.has(name)) {
+        graph.groupParent.set(name, parent);
       }
       continue;
     }
@@ -236,7 +245,14 @@ function parseMermaid(body: string): Graph {
       }
       continue;
     }
-    if (/^\s*(click|style|linkStyle|classDef|direction)\b/.exec(line)) {
+    // `class <name> session` marks a subgraph as a session block (one warm session
+    // across its members). Every other `class`/`classDef` line is styling we skip.
+    const cls = /^\s*class\s+([A-Za-z_]\w*)\s+session\b/.exec(line);
+    if (cls) {
+      graph.groupKind.set(cls[1]!, "session");
+      continue;
+    }
+    if (/^\s*(click|style|linkStyle|classDef|class|direction)\b/.exec(line)) {
       continue;
     }
     readNodes(line, graph, groupStack.length > 0 ? groupStack[groupStack.length - 1]! : null);

@@ -10,8 +10,9 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import type { LaunchResult, LaunchSpec, Launcher } from "./run.ts";
-import { RunError, run } from "./run.ts";
+import type { LaunchResult, LaunchSpec, Launcher, Session, SessionMode } from "./run.ts";
+import { RunError, cursorInsideSession, run, sessionBlockOf } from "./run.ts";
+import { parseLoop } from "./graph.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const EXAMPLE = resolve(HERE, "..", "assets", "example-loop.md");
@@ -207,8 +208,78 @@ write p1.md
 write p2.md
 `;
 
+const SESSION_BLOCK = `# t
+\`\`\`mermaid
+flowchart TD
+    subgraph debug [debug]
+        symptom["symptom"] -->|s.md| conclusive{"conclusive? (stop after 3)"}
+        conclusive -->|no: s.md| symptom
+        conclusive -->|yes: s.md| out["done"]
+    end
+    classDef session fill:#fef3c7,stroke:#f59e0b,stroke-dasharray:4 4;
+    class debug session
+\`\`\`
+## Prompts
+### symptom
+gather the symptom; write s.md
+### conclusive
+read s.md; end CONTINUE or STOP
+`;
+
+// A session-block loop whose exit edge leaves the block for a plain node, so the
+// single-session must close at the block boundary and `report` runs fresh.
+const SESSION_THEN_NODE = `# t
+\`\`\`mermaid
+flowchart TD
+    subgraph debug [debug]
+        symptom["symptom"] -->|s.md| conclusive{"conclusive? (stop after 3)"}
+        conclusive -->|no: s.md| symptom
+    end
+    conclusive -->|yes: s.md| report["report"]
+    report -->|r.md| done["done"]
+    classDef session fill:#fef3c7,stroke:#f59e0b,stroke-dasharray:4 4;
+    class debug session
+\`\`\`
+## Prompts
+### symptom
+gather the symptom; write s.md
+### conclusive
+read s.md; end CONTINUE or STOP
+### report
+read s.md; write r.md
+`;
+
+// A guarded fork inside a session block: the driver feeds only the chosen branch
+// as the next turn on the one live session; the other branch never runs.
+const SESSION_FORK = `# t
+\`\`\`mermaid
+flowchart TD
+    subgraph work [work]
+        begin["begin"] -->|b.md| gate{"go?"}
+        gate -->|yes: b.md| left["left"]
+        gate -->|no: b.md| right["right"]
+    end
+    left -->|l.md| done["done"]
+    right -->|r.md| done
+    classDef session fill:#fef3c7,stroke:#f59e0b,stroke-dasharray:4 4;
+    class work session
+\`\`\`
+## Prompts
+### begin
+write b.md
+### gate
+read b.md; end YES or NO
+### left
+write l.md
+### right
+write r.md
+`;
+
 class FakeLauncher {
-  calls: LaunchSpec[] = [];
+  opens: SessionMode[] = []; // one entry per session opened
+  calls: LaunchSpec[] = []; // every turn's spec, across all sessions
+  turnSession: number[] = []; // per turn: index (into opens) of the session that took it
+  closed = 0; // count of close() calls
   private verdicts: Record<string, string[]>;
   private skip: Set<string>;
 
@@ -217,7 +288,7 @@ class FakeLauncher {
     this.skip = new Set(skipOutputs);
   }
 
-  launcher: Launcher = async (spec: LaunchSpec): Promise<LaunchResult> => {
+  private takeTurn(spec: LaunchSpec, sessionIdx: number): LaunchResult {
     if (!this.skip.has(spec.nodeId)) {
       for (const p of spec.outputPaths) {
         mkdirSync(dirname(p), { recursive: true });
@@ -225,11 +296,28 @@ class FakeLauncher {
       }
     }
     this.calls.push(spec);
+    this.turnSession.push(sessionIdx);
     const n = this.calls.length;
     const queue = this.verdicts[spec.nodeId];
     const text = queue && queue.length > 0 ? queue.shift()! : "";
     return { resultText: text, sessionId: `sid-${spec.nodeId}-${n}` };
+  }
+
+  launcher: Launcher = ({ mode }: { mode: SessionMode }): Session => {
+    const sessionIdx = this.opens.length;
+    this.opens.push(mode);
+    return {
+      turn: async (spec: LaunchSpec): Promise<LaunchResult> => this.takeTurn(spec, sessionIdx),
+      close: async (): Promise<void> => {
+        this.closed++;
+      },
+    };
   };
+
+  // The session index each of a node's turns ran on (one entry per turn).
+  sessionsFor(nodeId: string): number[] {
+    return this.calls.map((c, i) => [c, i] as const).filter(([c]) => c.nodeId === nodeId).map(([, i]) => this.turnSession[i]!);
+  }
 
   ids(): string[] {
     return this.calls.map((c) => c.nodeId);
@@ -259,7 +347,7 @@ function progress(runDir: string): Record<string, unknown>[] {
 
 describe("TestU4Core", () => {
   test("dry run spawns nothing", async () => {
-    const explode: Launcher = async () => {
+    const explode: Launcher = () => {
       throw new Error("dry-run must not spawn");
     };
     const result = await run(EXAMPLE, null, explode, { dryRun: true });
@@ -276,6 +364,9 @@ describe("TestU4Core", () => {
     expect(fake.ids()).toEqual(["a", "b"]);
     const bInputs = fake.specFor("b").inputPaths.map((p) => basename(p));
     expect(bInputs).toContain("x.md");
+    // one multi-session open + close per node (behavior-identical proof)
+    expect(fake.opens.every((m) => m === "multi-session")).toBe(true);
+    expect(fake.closed).toBe(fake.ids().length);
   });
 
   test("shared resumes predecessor", async () => {
@@ -369,6 +460,9 @@ describe("TestU6Parallel", () => {
       .inputPaths.map((p) => basename(p))
       .sort();
     expect(sumInputs).toEqual(["lint.md", "types.md"]);
+    // parallel members + the join are each a fresh multi-session; no single-session
+    expect(fake.opens.every((m) => m === "multi-session")).toBe(true);
+    expect(fake.closed).toBe(fake.ids().length);
   });
 });
 
@@ -378,21 +472,27 @@ describe("TestProgressEvents", () => {
     const runDir = join(tmp, "run");
     const phasesAtCall: Record<string, string[]> = {};
     const fake = new FakeLauncher();
-    const probe: Launcher = async (spec) => {
-      const log = join(spec.runDir, ".progress.jsonl");
-      const phases: string[] = [];
-      if (existsSync(log)) {
-        for (const line of readFileSync(log, { encoding: "utf-8" }).split("\n")) {
-          if (line.trim()) {
-            const e = JSON.parse(line);
-            if (e.node === spec.nodeId) {
-              phases.push(e.phase);
+    const probe: Launcher = (opts) => {
+      const inner = fake.launcher(opts);
+      return {
+        turn: async (spec) => {
+          const log = join(spec.runDir, ".progress.jsonl");
+          const phases: string[] = [];
+          if (existsSync(log)) {
+            for (const line of readFileSync(log, { encoding: "utf-8" }).split("\n")) {
+              if (line.trim()) {
+                const e = JSON.parse(line);
+                if (e.node === spec.nodeId) {
+                  phases.push(e.phase);
+                }
+              }
             }
           }
-        }
-      }
-      phasesAtCall[spec.nodeId] = phases;
-      return fake.launcher(spec);
+          phasesAtCall[spec.nodeId] = phases;
+          return inner.turn(spec);
+        },
+        close: inner.close,
+      };
     };
     await run(loop, runDir, probe, { fresh: true });
     expect(phasesAtCall.a).toEqual(["start"]); // own start on disk, end not yet
@@ -555,6 +655,117 @@ describe("TestProgressEvents", () => {
 
 // BRANCH's YES fans into a parallel subgraph (review + effect) that joins at
 // report — a forward branch feeding a parallel group, now supported in Phase 3.
+describe("TestSessionBlockStatic", () => {
+  test("sessionBlockOf returns the enclosing session block", () => {
+    const g = parseLoop(SESSION_BLOCK);
+    expect(sessionBlockOf(g, "symptom")).toBe("debug");
+    expect(sessionBlockOf(g, "conclusive")).toBe("debug");
+    // `out` is the terminal outside the session block's execution
+    expect(sessionBlockOf(g, "out")).toBe("debug"); // declared inside the subgraph
+  });
+
+  test("sessionBlockOf is null outside any session block", () => {
+    const g = parseLoop(SEQ);
+    expect(sessionBlockOf(g, "a")).toBeNull();
+    expect(sessionBlockOf(g, "b")).toBeNull();
+  });
+
+  test("parallel group members are not session blocks", () => {
+    const g = parseLoop(PARALLEL_RUN);
+    expect(sessionBlockOf(g, "lint")).toBeNull();
+    expect(sessionBlockOf(g, "types")).toBeNull();
+  });
+
+  test("cursorInsideSession true for a block member, false for GROUP/null", () => {
+    const g = parseLoop(SESSION_BLOCK);
+    expect(cursorInsideSession(g, "symptom")).toBe(true);
+    expect(cursorInsideSession(g, null)).toBe(false);
+    expect(cursorInsideSession(g, "GROUP:debug")).toBe(false);
+    const seq = parseLoop(SEQ);
+    expect(cursorInsideSession(seq, "a")).toBe(false);
+  });
+
+  test("dry-run shows session:<name> for block members", async () => {
+    const loop = writeLoop(SESSION_BLOCK);
+    const result = await run(loop, join(tmp, "run"), new FakeLauncher().launcher, {
+      dryRun: true,
+    });
+    const rows = result.plan!;
+    expect(rows.find((r) => r.node === "symptom")!.session).toBe("session:debug");
+    expect(rows.find((r) => r.node === "conclusive")!.session).toBe("session:debug");
+  });
+});
+
+describe("TestSessionBlockRun", () => {
+  test("block runs as ONE single-session across every turn", async () => {
+    const loop = writeLoop(SESSION_BLOCK);
+    const fake = new FakeLauncher({ conclusive: ["CONTINUE", "CONTINUE", "STOP"] });
+    await run(loop, join(tmp, "run"), fake.launcher, { fresh: true });
+    // exactly one single-session opened, and no fresh multi-session anywhere
+    expect(fake.opens.filter((m) => m === "single-session").length).toBe(1);
+    expect(fake.opens.includes("multi-session")).toBe(false);
+    // every member turn ran on that one session (index 0)
+    expect(fake.sessionsFor("symptom").every((i) => i === 0)).toBe(true);
+    expect(fake.sessionsFor("conclusive").every((i) => i === 0)).toBe(true);
+    // one close for the whole block, at the walk's end
+    expect(fake.closed).toBe(1);
+  });
+
+  test("loop inside a block re-feeds turns, capped", async () => {
+    const loop = writeLoop(SESSION_BLOCK); // cap 3
+    const fake = new FakeLauncher({ conclusive: Array(10).fill("CONTINUE") });
+    await run(loop, join(tmp, "run"), fake.launcher, { fresh: true });
+    const ids = fake.ids();
+    // initial + cap(3) loop-backs, all as turns of the same session
+    expect(ids.filter((i) => i === "symptom").length).toBe(4);
+    expect(ids.filter((i) => i === "conclusive").length).toBe(4);
+    expect(fake.opens.filter((m) => m === "single-session").length).toBe(1);
+    expect(fake.sessionsFor("symptom").every((i) => i === 0)).toBe(true);
+  });
+
+  test("block closes when the cursor leaves it (loop exit to a fresh node)", async () => {
+    const loop = writeLoop(SESSION_THEN_NODE);
+    const fake = new FakeLauncher({ conclusive: ["STOP"] });
+    await run(loop, join(tmp, "run"), fake.launcher, { fresh: true });
+    // first session is the block's single-session; report runs on a later fresh one
+    expect(fake.opens[0]).toBe("single-session");
+    expect(fake.sessionsFor("symptom").every((i) => i === 0)).toBe(true);
+    expect(fake.sessionsFor("conclusive").every((i) => i === 0)).toBe(true);
+    expect(fake.opens[1]).toBe("multi-session");
+    expect(fake.sessionsFor("report")).toEqual([1]);
+    // block session closed at the boundary + the fresh report session closed after it
+    expect(fake.closed).toBe(2);
+  });
+
+  test("fork inside a block feeds only the chosen branch as the next turn", async () => {
+    const loop = writeLoop(SESSION_FORK);
+    const fake = new FakeLauncher({ gate: ["YES"] });
+    await run(loop, join(tmp, "run"), fake.launcher, { fresh: true });
+    const ids = fake.ids();
+    expect(ids).toEqual(["begin", "gate", "left"]); // only the yes branch ran
+    expect(ids).not.toContain("right");
+    // all three turns rode the one live session
+    expect(fake.opens.filter((m) => m === "single-session").length).toBe(1);
+    expect(fake.opens.includes("multi-session")).toBe(false);
+    expect(fake.turnSession.every((i) => i === 0)).toBe(true);
+    expect(fake.closed).toBe(1);
+  });
+
+  test("interrupted block re-runs from its first node", async () => {
+    const loop = writeLoop(SESSION_FORK);
+    const runDir = join(tmp, "run");
+    // `begin` fails to write b.md, aborting mid-block before any boundary checkpoint
+    const crash = new FakeLauncher({ gate: ["YES"] }, ["begin"]);
+    await expect(run(loop, runDir, crash.launcher, { fresh: true })).rejects.toBeInstanceOf(RunError);
+    // block-atomic: nothing was checkpointed while the cursor sat inside the block
+    expect(existsSync(join(runDir, ".state.json"))).toBe(false);
+    // resume (not fresh) re-runs the block from its entry
+    const resume = new FakeLauncher({ gate: ["YES"] });
+    await run(loop, runDir, resume.launcher);
+    expect(resume.ids()[0]).toBe("begin");
+  });
+});
+
 describe("TestForwardBranchIntoGroup", () => {
   test("yes runs the review group then the join", async () => {
     const loop = writeLoop(BRANCH);
