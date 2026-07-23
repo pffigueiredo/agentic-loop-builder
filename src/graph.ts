@@ -135,10 +135,26 @@ function splitLabel(raw: string): [string, string | null] {
 }
 
 // Parse a loop.md (Markdown + fenced mermaid + ## Prompts) into a Graph. Pure, no I/O.
+// The workflow title is the document's first level-1 heading (`# …`). It lives
+// outside the mermaid block, so it reads from the raw text. `/^#[ \t]+/` matches
+// a single `#` followed by whitespace, so `## Prompts` and `### id` headings
+// never match. Null when absent — compile() falls back to "loop", matching
+// run.ts's `graph.title || "loop"`.
+function extractTitle(text: string): string | null {
+  for (const line of text.split("\n")) {
+    const m = /^#[ \t]+(.+?)\s*$/.exec(line);
+    if (m) {
+      return m[1]!;
+    }
+  }
+  return null;
+}
+
 export function parseLoop(text: string): Graph {
   const mermaid = extractMermaid(text);
   const prompts = extractPrompts(text);
   const graph = parseMermaid(mermaid);
+  graph.title = extractTitle(text);
   for (const [nodeId, prompt] of prompts) {
     const node = graph.nodes.get(nodeId);
     if (node !== undefined) {

@@ -210,6 +210,14 @@ describe("TestExampleAE1", () => {
     }
     expect(g.isTerminal("done")).toBe(true);
   });
+
+  test("title comes from the H1", () => {
+    expect(parseLoop(exampleText()).title).toBe("Review until clean");
+  });
+
+  test("title is the first H1", () => {
+    expect(parseLoop(SEQUENCE).title).toBe("t"); // SEQUENCE's first line is `# t`
+  });
 });
 
 describe("TestParallel", () => {

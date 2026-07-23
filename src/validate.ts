@@ -107,26 +107,25 @@ function hasCycle(graph: Graph): boolean {
   return false;
 }
 
-export function mainValidate(argv: string[]): number {
-  if (argv.length !== 1) {
-    process.stderr.write("usage: validate <path/to/loop.md>\n");
-    return 2;
-  }
-  const path = argv[0]!;
+// One source of truth for the exit-code contract (2 usage/read error, 1 bad
+// loop, 0 success). Prints the same FAIL:/read-error lines mainValidate did;
+// returns the parsed graph only when it would have printed OK. Both `validate`
+// and `compile` gate on this so they accept byte-identical input.
+export function loadValidatedGraph(path: string): { graph: Graph } | { code: 1 | 2 } {
   let text: string;
   try {
     text = readFileSync(path, { encoding: "utf-8" });
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     process.stderr.write(`cannot read ${path}: ${msg}\n`);
-    return 2;
+    return { code: 2 };
   }
   const blocks = countMermaidBlocks(text);
   if (blocks > 1) {
     process.stderr.write(
       `FAIL: ${path} has ${blocks} \`\`\`mermaid blocks; expected exactly 1\n`,
     );
-    return 1;
+    return { code: 1 };
   }
   let graph: Graph;
   try {
@@ -134,7 +133,7 @@ export function mainValidate(argv: string[]): number {
   } catch (e) {
     if (e instanceof LoopParseError) {
       process.stderr.write(`FAIL: ${path} does not parse: ${e.message}\n`);
-      return 1;
+      return { code: 1 };
     }
     throw e;
   }
@@ -144,7 +143,19 @@ export function mainValidate(argv: string[]): number {
     for (const problem of problems) {
       process.stderr.write("  - " + problem + "\n");
     }
-    return 1;
+    return { code: 1 };
+  }
+  return { graph };
+}
+
+export function mainValidate(argv: string[]): number {
+  if (argv.length !== 1) {
+    process.stderr.write("usage: validate <path/to/loop.md>\n");
+    return 2;
+  }
+  const result = loadValidatedGraph(argv[0]!);
+  if ("code" in result) {
+    return result.code;
   }
   process.stdout.write("OK\n");
   return 0;
