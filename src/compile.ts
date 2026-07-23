@@ -192,3 +192,69 @@ export function walk(graph: Graph): Token[] {
   tokens.push({ k: "/workflow" });
   return tokens;
 }
+
+// The tunable strings. Structure is fixed; wording is locked by the golden files
+// and adjustable against real Claude Code runs (a golden update, not a code change).
+const PREAMBLE =
+  "You are running this workflow yourself, in one session. You own the control " +
+  "flow — there is no driver. Do the work described in each <step>, then follow " +
+  'that step\'s target="#id" to the next step. Do not skip or reorder steps.';
+
+const parallelInstruction =
+  "Use the Task tool to spawn one subagent per step below, run them concurrently, " +
+  "and wait for all to finish before continuing to the join target.";
+
+const loopInstruction = (max: number): string =>
+  "Repeat this region until the gate below tells you to stop. Track your pass " +
+  `count — you are capped at ${max} passes; stop when the gate says stop or when ` +
+  `you have finished ${max} passes, whichever comes first.`;
+
+// print folds the tape to a string; one arm per token kind, no control-flow
+// decisions. The only loop is over a decision token's cases. Flush-left: nesting
+// is conveyed by tags, so no indentation — which keeps the golden stable.
+export function print(tokens: Token[]): string {
+  const out: string[] = [];
+  for (const t of tokens) {
+    switch (t.k) {
+      case "workflow":
+        out.push(`<workflow name="${t.name}">`, PREAMBLE, "");
+        break;
+      case "/workflow":
+        out.push("</workflow>");
+        break;
+      case "step":
+        out.push(t.target ? `<step id="${t.id}" target="#${t.target}">` : `<step id="${t.id}">`);
+        out.push(t.body);
+        out.push("</step>");
+        break;
+      case "gate":
+        out.push(`<gate id="${t.id}" check="${t.check}">`);
+        for (const c of t.cases) out.push(`<case guard="${c.guard}" target="#${c.target}"/>`);
+        out.push("</gate>");
+        break;
+      case "branch":
+        out.push(`<branch id="${t.id}" decide="${t.decide}">`);
+        for (const c of t.cases) out.push(`<case guard="${c.guard}" target="#${c.target}"/>`);
+        out.push("</branch>");
+        break;
+      case "loop":
+        out.push(`<loop max="${t.max}" enter="#${t.enter}" exit="#${t.exit}">`);
+        out.push(loopInstruction(t.max));
+        break;
+      case "/loop":
+        out.push("</loop>");
+        break;
+      case "parallel":
+        out.push(t.join ? `<parallel join="#${t.join}">` : "<parallel>");
+        out.push(parallelInstruction);
+        break;
+      case "/parallel":
+        out.push("</parallel>");
+        break;
+      case "done":
+        out.push("<done/>");
+        break;
+    }
+  }
+  return out.join("\n") + "\n";
+}

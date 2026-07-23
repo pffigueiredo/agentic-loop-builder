@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import { describe, expect, test } from "vitest";
 import { parseLoop } from "./graph.ts";
-import { walk, type Token } from "./compile.ts";
+import { print, walk, type Token } from "./compile.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const asset = (name: string): string =>
@@ -81,5 +81,39 @@ ship
     // no token kind exists for edges/sessions/shared; nothing to assert beyond
     // the exact tape above — this test documents the no-op intent.
     expect(kinds(t)).not.toContain("edge");
+  });
+});
+
+describe("print — per-token wording", () => {
+  test("step with a target", () => {
+    const s = print([{ k: "step", id: "review", target: "check", body: "Do the review." }]);
+    expect(s).toBe('<step id="review" target="#check">\nDo the review.\n</step>\n');
+  });
+
+  test("step body is copied verbatim (multi-line, backticks untouched)", () => {
+    const body = "Run `/skill-review`.\n\nWrite findings to `findings.md`.";
+    const s = print([{ k: "step", id: "review", target: null, body }]);
+    expect(s).toContain(body);
+    expect(s.startsWith('<step id="review">\n')).toBe(true);
+  });
+
+  test("gate renders one case per verdict", () => {
+    const s = print([{ k: "gate", id: "check", check: "any findings left?",
+      cases: [{ guard: "yes", target: "fix" }, { guard: "no", target: "done" }] }]);
+    expect(s).toBe(
+      '<gate id="check" check="any findings left?">\n' +
+      '<case guard="yes" target="#fix"/>\n' +
+      '<case guard="no" target="#done"/>\n' +
+      "</gate>\n",
+    );
+  });
+
+  test("parallel join=null omits the attribute", () => {
+    expect(print([{ k: "parallel", join: null }])).toContain("<parallel>\n");
+    expect(print([{ k: "parallel", join: "apply" }])).toContain('<parallel join="#apply">');
+  });
+
+  test("done is childless", () => {
+    expect(print([{ k: "done" }])).toBe("<done/>\n");
   });
 });
