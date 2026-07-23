@@ -9,6 +9,7 @@
 
 import type { Graph, Loop } from "./graph.ts";
 import { reaches } from "./graph.ts";
+import { loadValidatedGraph } from "./validate.ts";
 
 type Case = { guard: string; target: string };
 export type Token =
@@ -257,4 +258,26 @@ export function print(tokens: Token[]): string {
     }
   }
   return out.join("\n") + "\n";
+}
+
+// compile composes the two passes: walk routes, print words. Trivial by design —
+// the split is the point, so the composition carries no logic.
+export function compile(graph: Graph): string {
+  return print(walk(graph));
+}
+
+// The `compile` verb entrypoint. Mirrors mainValidate: own usage line, shared
+// gate. On any failure the gate already printed FAIL:/read-error to stderr and we
+// emit nothing to stdout, returning its exit code.
+export function mainCompile(argv: string[]): number {
+  if (argv.length !== 1) {
+    process.stderr.write("usage: compile <path/to/loop.md>\n");
+    return 2;
+  }
+  const result = loadValidatedGraph(argv[0]!);
+  if ("code" in result) {
+    return result.code;
+  }
+  process.stdout.write(compile(result.graph));
+  return 0;
 }

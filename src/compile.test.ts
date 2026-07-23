@@ -1,13 +1,16 @@
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { describe, expect, test } from "vitest";
 import { parseLoop } from "./graph.ts";
-import { print, walk, type Token } from "./compile.ts";
+import { compile, mainCompile, print, walk, type Token } from "./compile.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const asset = (name: string): string =>
   readFileSync(resolve(HERE, "..", "assets", name), { encoding: "utf-8" });
+const golden = (name: string): string =>
+  readFileSync(resolve(HERE, "..", "test", name), { encoding: "utf-8" });
 const kinds = (t: Token[]): string[] => t.map((x) => x.k);
 
 describe("walk — tape routing", () => {
@@ -115,5 +118,36 @@ describe("print — per-token wording", () => {
 
   test("done is childless", () => {
     expect(print([{ k: "done" }])).toBe("<done/>\n");
+  });
+});
+
+describe("compile — golden byte-fidelity", () => {
+  test.each([
+    ["example-loop.md", "compile-example.golden"],
+    ["parallel-loop.md", "compile-parallel.golden"],
+    ["branch-loop.md", "compile-branch.golden"],
+  ])("%s compiles to its golden", (fixture, expected) => {
+    expect(compile(parseLoop(asset(fixture)))).toBe(golden(expected));
+  });
+});
+
+describe("mainCompile — gate", () => {
+  test("valid loop.md exits 0", () => {
+    expect(mainCompile([resolve(HERE, "..", "assets", "example-loop.md")])).toBe(0);
+  });
+
+  test("usage error exits 2", () => {
+    expect(mainCompile([])).toBe(2);
+  });
+
+  test("malformed graph exits 1 and emits nothing to stdout", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "compile-"));
+    try {
+      const p = join(tmp, "loop.md");
+      writeFileSync(p, "# t\n```mermaid\nflowchart TD\n  a --> b\n```\n"); // no prompts
+      expect(mainCompile([p])).toBe(1);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

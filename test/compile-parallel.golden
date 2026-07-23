@@ -1,0 +1,17 @@
+<workflow name="Parallel checks">
+You are running this workflow yourself, in one session. You own the control flow — there is no driver. Do the work described in each <step>, then follow that step's target="#id" to the next step. Do not skip or reorder steps.
+
+<parallel join="#apply">
+Use the Task tool to spawn one subagent per step below, run them concurrently, and wait for all to finish before continuing to the join target.
+<step id="review">
+Review the diff for correctness.
+</step>
+<step id="effect">
+Check for unintended side-effects.
+</step>
+</parallel>
+<step id="apply" target="#done">
+Merge both findings, then commit.
+</step>
+<done/>
+</workflow>

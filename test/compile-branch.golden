@@ -1,0 +1,18 @@
+<workflow name="Triage and ship">
+You are running this workflow yourself, in one session. You own the control flow — there is no driver. Do the work described in each <step>, then follow that step's target="#id" to the next step. Do not skip or reorder steps.
+
+<branch id="triage" decide="bug or feature?">
+<case guard="bug" target="#fix"/>
+<case guard="feat" target="#design"/>
+</branch>
+<step id="fix" target="#ship">
+Fix the reported bug.
+</step>
+<step id="design" target="#ship">
+Design the new feature.
+</step>
+<step id="ship" target="#done">
+Commit, push, and open a PR.
+</step>
+<done/>
+</workflow>
