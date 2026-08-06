@@ -1,11 +1,9 @@
 // Compile a validated loop.md graph into a plain self-driving prompt.
 //
-// Two passes: walk(graph) does ALL control-flow routing → a flat Token[] tape;
-// print(tokens) is a decision-free switch → the XML skeleton. The split lets the
-// tape be tested for routing separately from print for wording. The walk only
-// ROUTES to control flow the parser already found (graph.loops, graph.groups,
-// edge.guard, isTerminal, reaches) — it never re-derives it, so the plain
-// projection and the driven path (run.ts) agree by construction.
+// Two passes: walk(graph) does all control-flow routing → a flat Token[] tape;
+// print(tokens) is a decision-free switch → the XML skeleton. The walk only
+// routes control flow the parser already found, never re-deriving it, so the
+// plain projection and the driven path (run.ts) agree by construction.
 
 import type { Graph, Loop } from "./graph.ts";
 import { reaches } from "./graph.ts";
@@ -21,14 +19,13 @@ export type Token =
   | { k: "parallel"; join: string | null } | { k: "/parallel" }
   | { k: "done" };
 
-// Entry = first node in insertion order — the same entry run.ts falls back to
-// (run.ts:206 prefers a zero-in-edge node, else first-inserted; on a loop like
-// example-loop.md no node has zero in-edges, so it too lands on the first node).
+// First node in insertion order — the entry run.ts falls back to when no node has
+// zero in-edges, which is every loop.
 function entry(graph: Graph): string | null {
   return graph.nodes.keys().next().value ?? null;
 }
 
-// Insertion index per node id, for "region's first node" (the loop's enter).
+// Insertion index per node id, for picking a region's first node.
 function indexOf(graph: Graph): Map<string, number> {
   const idx = new Map<string, number>();
   let i = 0;
@@ -38,7 +35,7 @@ function indexOf(graph: Graph): Map<string, number> {
 
 // A loop's region: the stop-check plus every node on a path from the continue
 // target back to the stop-check. Same reaches() the driver relies on, so plain
-// and driven bound the loop identically. (TDD: region(L).)
+// and driven bound the loop identically.
 function regionOf(graph: Graph, loop: Loop): Set<string> {
   const region = new Set<string>([loop.stopCheck]);
   const from = loop.continueEdge.dst;
@@ -47,14 +44,9 @@ function regionOf(graph: Graph, loop: Loop): Set<string> {
       region.add(id);
     }
   }
-  // A parallel group is atomic: its members run as one concurrent set, so a
-  // region cannot hold some and not others. reaches() alone misses a member with
-  // no in-edge of its own — the group is entered as a whole, so nothing routes to
-  // that member individually — which would leave the region's first-in-insertion-
-  // order node (the loop's enter, below) wrong whenever that member is declared
-  // first. Session groups are deliberately NOT closed over: they are an
-  // execution-mode grouping, not a control-flow one, and their members route
-  // individually.
+  // A parallel group is atomic, so a region cannot hold some members and not
+  // others — reaches() misses any member with no in-edge of its own. Session
+  // groups route individually and are deliberately not closed over.
   for (const [name, members] of graph.groups) {
     if (graph.groupKind.get(name) !== "parallel") continue;
     if (members.some((m) => region.has(m))) {
@@ -64,9 +56,8 @@ function regionOf(graph: Graph, loop: Loop): Set<string> {
   return region;
 }
 
-// The single node a parallel group fans into: the union of members' out-edge
-// targets outside the set. One node → join="#that"; none → null (omit attr).
-// Mirrors run.ts groupJoin but tolerant (no throw): the graph already validated.
+// The single node a parallel group fans into, or null when there isn't exactly
+// one. Unlike run.ts's groupJoin this never throws — the graph already validated.
 function groupJoin(graph: Graph, memberIds: string[]): string | null {
   const memberSet = new Set(memberIds);
   const dsts = new Set<string>();
@@ -88,25 +79,18 @@ function isParallelMember(graph: Graph, id: string): boolean {
   return g !== null && graph.groupKind.get(g) === "parallel";
 }
 
-// walk follows edges from the entry node in control-flow order and emits the flat
-// tape. It is a small state machine — a FIFO worklist of pending cursor nodes plus
-// a shared emitted set — not an index scan over graph.nodes (which the gate-first
-// counterexample proves is the wrong spine). The two enclosing kinds (loop,
-// parallel) emit their whole region contiguously between open/close tokens, then
-// continue from the single node they exit into.
-//
-// Every node goes through one classifier (emit) whose arms are fixed-priority:
-// loop-enter → parallel-member → terminal → stop-check gate → guarded branch →
-// plain step. Loop before parallel because a node can be both and the loop is
-// then the outer construct. Ties break on graph.edges order (preserved because we
-// iterate outEdges, which filters graph.edges in array order).
+// walk follows edges from the entry node, not an index scan over graph.nodes: a
+// gate-first loop declares its exit node between two body nodes, so declaration
+// order would emit that exit inside the loop. Arms are fixed-priority, loop
+// before parallel because a node can be both and the loop is then the outer
+// construct. Ties break on graph.edges order, preserved via outEdges.
 export function walk(graph: Graph): Token[] {
   const tokens: Token[] = [];
   const emitted = new Set<string>();
   const idx = indexOf(graph);
   const stopChecks = new Set(graph.loops.map((l) => l.stopCheck));
 
-  // enterNode(id) -> Loop, where enter = the region member first in insertion order.
+  // A loop is entered at its region member first in insertion order.
   const loopByEnter = new Map<string, Loop>();
   for (const loop of graph.loops) {
     const region = [...regionOf(graph, loop)];
@@ -115,7 +99,7 @@ export function walk(graph: Graph): Token[] {
   }
 
   const queue: string[] = [];
-  const openLoops = new Set<Loop>(); // loops already opened; see the loop arm
+  const openLoops = new Set<Loop>();
   const enqueue = (id: string | null): void => {
     if (id !== null) queue.push(id);
   };
@@ -125,22 +109,17 @@ export function walk(graph: Graph): Token[] {
     return outs.length === 1 ? outs[0]!.dst : null;
   };
 
-  // ONE classifier, used at top level and inside an enclosing region alike.
-  // `region` bounds it: null at top level, non-null while emitting a loop's
-  // interior. The bound changes only how a successor is followed (see advance),
-  // never which arms apply — so a construct is registered once and works in both
-  // positions. Keeping two classifiers instead (a full top-level one and a
-  // reduced in-region one) is what let a parallel group inside a loop compile to
-  // a bare step, since only the top-level one ever learned about parallel.
+  // One classifier for every node. `region` is null at top level, non-null while
+  // emitting a loop's interior; it bounds which successors are followed, never
+  // which arms apply, so each construct works in both positions.
   const emit = (id: string, region: Set<string> | null): void => {
     if (emitted.has(id)) return;
     if (region !== null && !region.has(id)) return;
 
-    // Follow a successor: recurse while bounded so the region stays contiguous
-    // between its open/close tokens; queue at top level so the current span
-    // finishes first (which is what keeps reconverging branch arms in edge order,
-    // both arms landing before the join node they share). An out-of-region
-    // successor is the loop's exit — left for the enclosing caller to enqueue.
+    // Recurse while bounded to keep the region contiguous between its open/close
+    // tokens; queue at top level so reconverging branch arms both land before the
+    // join node they share. An out-of-region successor is the loop's exit, left
+    // for the enclosing caller.
     const advance = (next: string | null): void => {
       if (next === null) return;
       if (region === null) {
@@ -150,16 +129,8 @@ export function walk(graph: Graph): Token[] {
       }
     };
 
-    // 1. loop enter -> emit the region inside <loop>, then continue from the exit.
-    // BEFORE the parallel arm: when a node is both a loop enter and a parallel
-    // member (a concurrent group at the top of a retry loop), the loop is the
-    // outer construct and must open first — otherwise the parallel arm returns
-    // and the <loop> never opens at all.
-    //
-    // `openLoops` guards re-entry: opening a loop immediately re-classifies its
-    // own enter node, now bounded to the region, which would match this arm again
-    // forever. Marking it open first lets that second visit fall through to the
-    // arm that actually emits the node.
+    // Loop enter. openLoops guards re-entry: opening a loop re-classifies its own
+    // enter node, which would match this arm forever.
     const loop = loopByEnter.get(id);
     if (loop !== undefined && !openLoops.has(loop)) {
       openLoops.add(loop);
@@ -172,7 +143,6 @@ export function walk(graph: Graph): Token[] {
       return;
     }
 
-    // 2. parallel member -> emit the whole set inside <parallel>, then the join.
     if (isParallelMember(graph, id)) {
       const group = graph.nodes.get(id)!.group!;
       const members = graph.groups.get(group) ?? [];
@@ -180,7 +150,7 @@ export function walk(graph: Graph): Token[] {
       tokens.push({ k: "parallel", join });
       for (const m of members) {
         emitted.add(m);
-        // Members carry NO target — the <parallel> wrapper owns the single exit.
+        // Members carry no target — the <parallel> wrapper owns the single exit.
         tokens.push({ k: "step", id: m, target: null, body: graph.nodes.get(m)!.prompt ?? "" });
       }
       tokens.push({ k: "/parallel" });
@@ -188,7 +158,6 @@ export function walk(graph: Graph): Token[] {
       return;
     }
 
-    // 3. terminal sentinel.
     if (graph.isTerminal(id)) {
       emitted.add(id);
       tokens.push({ k: "done" });
@@ -198,8 +167,7 @@ export function walk(graph: Graph): Token[] {
     const node = graph.nodes.get(id)!;
     const outs = graph.outEdges(id);
 
-    // 4. a loop's stop-check -> <gate>. Non-enclosing: one token whose cases are
-    // the continue target(s) plus the loop's declared exit, consuming nothing.
+    // A stop-check's cases are its continue target(s) plus the loop's exit.
     if (stopChecks.has(id)) {
       emitted.add(id);
       const cases = outs.map((e) => ({ guard: e.guard ?? "", target: e.dst }));
@@ -208,8 +176,7 @@ export function walk(graph: Graph): Token[] {
       return;
     }
 
-    // 5. guarded forward decision -> <branch>, also non-enclosing; the arms are
-    // ordinary steps emitted in edge order.
+    // A branch encloses nothing; its arms are ordinary steps in edge order.
     if (node.kind === "decision" && outs.some((e) => e.guard)) {
       emitted.add(id);
       const cases = outs.map((e) => ({ guard: e.guard ?? "", target: e.dst }));
@@ -218,7 +185,6 @@ export function walk(graph: Graph): Token[] {
       return;
     }
 
-    // 6. plain step.
     emitted.add(id);
     tokens.push({ k: "step", id, target: targetOf(id), body: node.prompt ?? "" });
     advance(targetOf(id));
@@ -233,14 +199,14 @@ export function walk(graph: Graph): Token[] {
   return tokens;
 }
 
-// The tunable strings. Structure is fixed; wording is locked by the golden files
-// and adjustable against real Claude Code runs (a golden update, not a code change).
+// Steering wording, tuned against real runs. The goldens lock it, so a revision
+// is a golden update rather than a code change.
 const PREAMBLE =
   "You are running this workflow yourself, in one session. You own the control " +
   "flow — there is no driver. Do the work described in each <step>, then follow " +
   'that step\'s target="#id" to the next step. Do not skip or reorder steps.';
 
-const parallelInstruction =
+const PARALLEL_INSTRUCTION =
   "Use the Task tool to spawn one subagent per step below, run them concurrently, " +
   "and wait for all to finish before continuing to the join target.";
 
@@ -249,9 +215,8 @@ const loopInstruction = (max: number): string =>
   `count — you are capped at ${max} passes; stop when the gate says stop or when ` +
   `you have finished ${max} passes, whichever comes first.`;
 
-// print folds the tape to a string; one arm per token kind, no control-flow
-// decisions. The only loop is over a decision token's cases. Flush-left: nesting
-// is conveyed by tags, so no indentation — which keeps the golden stable.
+// One arm per token kind, no control-flow decisions. Flush-left: tags convey the
+// nesting, and no indentation keeps the goldens stable.
 export function print(tokens: Token[]): string {
   const out: string[] = [];
   for (const t of tokens) {
@@ -286,7 +251,7 @@ export function print(tokens: Token[]): string {
         break;
       case "parallel":
         out.push(t.join ? `<parallel join="#${t.join}">` : "<parallel>");
-        out.push(parallelInstruction);
+        out.push(PARALLEL_INSTRUCTION);
         break;
       case "/parallel":
         out.push("</parallel>");
@@ -299,15 +264,12 @@ export function print(tokens: Token[]): string {
   return out.join("\n") + "\n";
 }
 
-// compile composes the two passes: walk routes, print words. Trivial by design —
-// the split is the point, so the composition carries no logic.
 export function compile(graph: Graph): string {
   return print(walk(graph));
 }
 
-// The `compile` verb entrypoint. Mirrors mainValidate: own usage line, shared
-// gate. On any failure the gate already printed FAIL:/read-error to stderr and we
-// emit nothing to stdout, returning its exit code.
+// On failure the gate has already written FAIL:/read-error to stderr, and we emit
+// nothing to stdout.
 export function mainCompile(argv: string[]): number {
   if (argv.length !== 1) {
     process.stderr.write("usage: compile <path/to/loop.md>\n");

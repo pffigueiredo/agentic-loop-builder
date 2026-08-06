@@ -37,10 +37,9 @@ export function checkLoop(graph: Graph): string[] {
       );
     }
   }
-  // A session block runs its members as turns of one live session, so it cannot
-  // contain a parallel group (concurrent members can't be sequential turns). Both
-  // are subgraphs, so this is a nesting check: a parallel group whose ancestry
-  // reaches a session block is rejected. Forks/loops inside a block stay allowed.
+  // A session block runs its members as turns of one live session, so concurrent
+  // members can't be sequential turns: reject a parallel group whose subgraph
+  // ancestry reaches a session block. Forks and loops inside a block are fine.
   for (const [name, kind] of graph.groupKind) {
     if (kind !== "parallel") {
       continue;
@@ -107,10 +106,8 @@ function hasCycle(graph: Graph): boolean {
   return false;
 }
 
-// One source of truth for the exit-code contract (2 usage/read error, 1 bad
-// loop, 0 success). Prints the same FAIL:/read-error lines mainValidate did;
-// returns the parsed graph only when it would have printed OK. Both `validate`
-// and `compile` gate on this so they accept byte-identical input.
+// The gate `validate` and `compile` share, so they accept identical input and
+// report it identically: 2 on a read error, 1 on a bad loop, else the graph.
 export function loadValidatedGraph(path: string): { graph: Graph } | { code: 1 | 2 } {
   let text: string;
   try {

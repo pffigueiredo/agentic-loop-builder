@@ -80,11 +80,7 @@ ship
   });
 
   test("a parallel group at the loop enter nests inside <loop>, not instead of it", () => {
-    // Regression: `correct` is BOTH the loop enter and a parallel member. When the
-    // parallel arm was classified first it returned before the loop arm ran, so no
-    // <loop> was emitted at all and the stop-check — excluded from the branch arm
-    // for being a stop-check — degraded into a targetless <step>, losing the retry
-    // and the exit. Loop is the outer construct, so it must open first.
+    // `correct` is both the loop enter and a parallel member.
     const t = walk(parseLoop(asset("parallel-in-loop-loop.md")));
     expect(kinds(t)).toEqual([
       "workflow", "loop", "parallel", "step", "step", "/parallel",
@@ -100,20 +96,13 @@ ship
   });
 
   test("a parallel member with no in-edge of its own is still emitted", () => {
-    // Regression: region membership comes from reaches(), and nothing routes to
-    // `effect` individually — the group is entered as a whole — so it fell outside
-    // the region and was dropped from the tape entirely, silently compiling a
-    // two-axis review down to one axis. regionOf now closes over parallel groups.
     const t = walk(parseLoop(asset("parallel-in-loop-loop.md")));
     const steps = t.filter((x) => x.k === "step") as Extract<Token, { k: "step" }>[];
     expect(steps.map((s) => s.id)).toEqual(["correct", "effect", "merge"]);
   });
 
   test("a parallel group mid-region nests too, dropping no member", () => {
-    // The other half of the regression: with the group in the MIDDLE of the region
-    // rather than at its enter, `b` has no in-edge of its own AND is not the enter,
-    // so reaches() left it out of the region and nothing else reached it — it
-    // vanished from the tape while the output still looked well-formed.
+    // `b` is neither the region's enter nor the target of any edge into the group.
     const MID = `# m
 \`\`\`mermaid
 flowchart TD
@@ -150,8 +139,6 @@ Clean? End \`yes\` or \`no\`.
   });
 
   test("every non-terminal node is emitted exactly once, on every fixture", () => {
-    // The property both regressions violated: one dropped a node, the other left
-    // a node unreachable. Cheaper to hold globally than to re-assert per fixture.
     for (const name of [
       "example-loop.md", "parallel-loop.md", "branch-loop.md",
       "session-loop.md", "parallel-in-loop-loop.md",
@@ -167,11 +154,12 @@ Clean? End \`yes\` or \`no\`.
     }
   });
 
-  test("artifacts / session / :::shared produce no token", () => {
-    const t = walk(parseLoop(asset("parallel-loop.md")));
-    // no token kind exists for edges/sessions/shared; nothing to assert beyond
-    // the exact tape above — this test documents the no-op intent.
-    expect(kinds(t)).not.toContain("edge");
+  test("session blocks compile to ordinary steps, with no session token", () => {
+    const t = walk(parseLoop(asset("session-loop.md")));
+    expect(kinds(t)).toEqual([
+      "workflow", "step", "step", "branch", "step", "step",
+      "loop", "step", "gate", "/loop", "step", "done", "/workflow",
+    ]);
   });
 });
 

@@ -364,7 +364,7 @@ describe("TestU4Core", () => {
     expect(fake.ids()).toEqual(["a", "b"]);
     const bInputs = fake.specFor("b").inputPaths.map((p) => basename(p));
     expect(bInputs).toContain("x.md");
-    // one multi-session open + close per node (behavior-identical proof)
+    // one multi-session open + close per node
     expect(fake.opens.every((m) => m === "multi-session")).toBe(true);
     expect(fake.closed).toBe(fake.ids().length);
   });

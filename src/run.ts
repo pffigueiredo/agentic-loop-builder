@@ -46,14 +46,12 @@ export interface LaunchResult {
   sessionId: string;
 }
 
-// How the engine reaches the model. "multi-session" is a fresh `claude -p` per
-// node (today's default); "single-session" is one live process shared across a
-// session block (Phase 3). Both flow through the same `Session` seam.
+// How the engine reaches the model: a fresh `claude -p` per node (the default),
+// or one live process shared across a session block.
 export type SessionMode = "multi-session" | "single-session";
 
-// The engine↔launcher seam: the walk opens a Session, feeds it turns, and closes
-// it. A "multi-session" Session takes one turn then closes; a "single-session"
-// Session takes N turns across a block.
+// The engine↔launcher seam: the walk opens a Session, feeds it turns, closes it.
+// A multi-session takes one turn then closes; a single-session takes N.
 export interface Session {
   turn(spec: LaunchSpec): Promise<LaunchResult>;
   close(): Promise<void>;
@@ -163,8 +161,7 @@ function members(graph: Graph, group: string): string[] {
 }
 
 // The enclosing `session` block for a plain node id, or null. A node's `group` is
-// its innermost subgraph; it names a session block only when that group's kind is
-// "session". Mirrors loopFor/maybeGroup: a pure lookup off the graph.
+// its innermost subgraph, which names a block only when that group is a session.
 export function sessionBlockOf(graph: Graph, nodeId: string): string | null {
   const node = graph.nodes.get(nodeId);
   if (node === undefined || node.group === null) {
@@ -173,9 +170,8 @@ export function sessionBlockOf(graph: Graph, nodeId: string): string | null {
   return graph.groupKind.get(node.group) === "session" ? node.group : null;
 }
 
-// True when the cursor is a plain node id sitting inside a session block. A
-// GROUP:<name> cursor is never inside a session block — parallel and session are
-// mutually exclusive (validate rejects a parallel group nested in a session).
+// True when the cursor is a plain node id inside a session block. A GROUP: cursor
+// never is: validate rejects a parallel group nested in a session block.
 export function cursorInsideSession(graph: Graph, cursor: string | null): boolean {
   if (cursor === null || cursor.startsWith(GROUP_PREFIX)) {
     return false;
@@ -285,7 +281,7 @@ function branchNext(
 
 // Route into a parallel group when the next node belongs to one. A session block
 // is deliberately not a GROUP: cursor — its members flow through as plain node
-// ids so nextNode routes their forks and loops exactly as today.
+// ids so nextNode routes their forks and loops normally.
 function maybeGroup(graph: Graph, nodeId: string | null, state: State): string | null {
   if (nodeId === null) {
     return null;
@@ -326,8 +322,8 @@ function saveState(runDir: string, state: State): void {
 
 // --- launcher ----------------------------------------------------------------
 
-// Augment a node's prompt with run-folder wiring. Shared by both Session modes
-// so the two transports can never drift on how a turn is framed.
+// Augment a node's prompt with run-folder wiring. Shared by both Session modes so
+// the two transports can't drift on how a turn is framed.
 function buildPrompt(spec: LaunchSpec): string {
   const lines = [spec.prompt, "", `Artifacts for this run live in: ${spec.runDir}.`];
   if (spec.inputPaths.length > 0) {
@@ -344,10 +340,8 @@ function toResult(json: { result?: string; session_id?: string }): LaunchResult 
   return { resultText: json.result ?? "", sessionId: json.session_id ?? "" };
 }
 
-// A fresh `claude -p` process per turn (today's default). `turn` is the old
-// `realLauncher` body verbatim minus the two extracted helpers; `close` is a
-// no-op because the process has already exited. Not exercised by unit tests
-// (spawns a real CLI).
+// A fresh `claude -p` process per turn (the default). `close` is a no-op because
+// the process has already exited. Not exercised by unit tests (spawns a real CLI).
 class OneShotSession implements Session {
   async turn(spec: LaunchSpec): Promise<LaunchResult> {
     const prompt = buildPrompt(spec);
@@ -376,12 +370,10 @@ class OneShotSession implements Session {
   async close(): Promise<void> {}
 }
 
-// One live `claude` process kept alive across a session block, fed one turn per
-// member node. Lazily spawns a persistent `--input-format stream-json` process on
-// the first turn, writes one user message per turn, and reads the ndjson stream
-// back until this turn's `result` line. `resumeSessionId` is unused here — the
-// live process already holds the block's context. Not exercised by unit tests
-// (spawns a real CLI), like OneShotSession.
+// One live `claude` process across a session block, fed one turn per member node.
+// Spawned lazily on the first turn, then read back as ndjson until each turn's
+// `result` line. `resumeSessionId` is unused — the live process already holds the
+// block's context. Not exercised by unit tests (spawns a real CLI).
 class PersistentSession implements Session {
   static readonly #STDERR_TAIL_MAX = 4096; // keep only the last few KB of stderr for diagnostics
 
@@ -594,13 +586,7 @@ async function runNode(
 // more than `limit` run at once; results keep task order. The first rejection
 // propagates (like Promise.all and Python's `future.result()`); in-flight siblings
 // keep running rather than being aborted. Hand-rolled — no p-limit dependency.
-//
-// Await semantics differ slightly from Python's `ThreadPoolExecutor` context
-// manager: there, `shutdown(wait=True)` joins every sibling before the first
-// exception surfaces, so `failed` is emitted only after all members finish. Here
-// `Promise.all` rejects on the first rejection while siblings are still in flight,
-// so a sibling may still emit its `end` after `failed`. Immaterial to correctness —
-// the run is being torn down on this path either way — but not exact parity.
+// A still-running sibling can therefore emit its `end` after another's `failed`.
 function boundedAll<T>(tasks: (() => Promise<T>)[], limit: number): Promise<T[]> {
   const results: T[] = new Array(tasks.length);
   let cursor = 0;
@@ -629,8 +615,7 @@ async function runGroup(
   iters: Record<string, number>,
   caps: Record<string, number>,
 ): Promise<[string, string, string][]> {
-  // Each member runs in its own fresh multi-session — one open/turn/close per
-  // member, exactly as today.
+  // Each member runs in its own fresh multi-session.
   const runMember = async (
     m: Node,
     ss: Record<string, string>,
@@ -741,9 +726,6 @@ export async function run(
       const [it, cp] = position(node.id);
       currentNode = node.id;
       ranAny = true;
-      // Choose the session for this turn. Close the active block session if the
-      // cursor has left its block; open a single-session on entering a block;
-      // otherwise a fresh multi-session for this one node.
       const block = sessionBlockOf(graph, node.id);
       if (active && active.block !== block) {
         await active.session.close();
@@ -771,7 +753,7 @@ export async function run(
       state.cursor = nextCursor;
       // Block-atomic checkpoint: while the cursor is still inside a session block,
       // .state.json stays at the block entry so an interrupted block re-runs from
-      // its first node. Nodes outside a block checkpoint per-node, as today.
+      // its first node; nodes outside a block checkpoint per-node.
       if (!cursorInsideSession(graph, state.cursor)) {
         saveState(dir, state);
       }
