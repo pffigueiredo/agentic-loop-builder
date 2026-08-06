@@ -27,6 +27,15 @@ Turn the user's plain-text description (`$ARGUMENTS`) into a `loop.md` — a Mer
    bun ${CLAUDE_PLUGIN_ROOT}/src/cli.ts validate <the loop.md you wrote>
    ```
    If it reports problems, fix the `loop.md` and re-run until it prints `OK`.
-5. Show the user the result. They can redline it, then `loop-builder:run` it (try `--dry-run` first).
+5. Show the user the result and let them redline it.
+6. **Ask which output they want — a driven loop or a plain prompt.** Both read the same `loop.md` and differ in who owns the control flow. State the deciding trade-off when you ask: the driver enforces each loop cap externally, while a plain prompt can only ask the agent to count its own passes. **If the workflow needs "exactly N, enforced", it needs the driven loop.**
+   - **Driven loop** — hand the `loop.md` to `loop-builder:run` (try `--dry-run` first). The driver walks the graph, spawns the sessions the execution modes from step 2 call for, threads each edge's artifact through a run folder, and stops each loop at its cap. Best for long, isolated, artifact-heavy work.
+   - **Plain prompt** — compile the `loop.md` into a single self-driving prompt:
+     ```bash
+     bun ${CLAUDE_PLUGIN_ROOT}/src/cli.ts compile <the loop.md you wrote>
+     ```
+     Echo the compiled prompt back in the conversation; nothing is written to disk, so the `loop.md` stays the single source of truth and the prompt is a recompile-on-demand view of it. The author pastes it into a fresh `claude` session and that one agent follows the whole workflow itself, with no run folder and no artifact hand-off between steps.
+
+     Because it is **one session for the whole workflow**, step 2's per-stretch execution modes don't apply: edge artifacts, `session` blocks, and `:::shared` all compile to nothing. Keep them in the `loop.md` anyway — the same file still serves the driven path.
 
 Author only — do not run the loop from `setup`.

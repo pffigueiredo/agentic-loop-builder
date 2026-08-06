@@ -1,0 +1,18 @@
+<workflow name="Review until clean">
+You are running this workflow yourself, in one session. You own the control flow — there is no driver. Do the work described in each <step>, then follow that step's target="#id" to the next step. Do not skip or reorder steps.
+
+<loop max="5" enter="#review" exit="#done">
+Repeat this region until the gate below tells you to stop. Track your pass count — you are capped at 5 passes; stop when the gate says stop or when you have finished 5 passes, whichever comes first.
+<step id="review" target="#check">
+Run `/skill-review` on the current working tree. Write every finding, one per line, to `findings.md`. If there are no findings, write an empty `findings.md`.
+</step>
+<gate id="check" check="any findings left?">
+<case guard="yes" target="#fix"/>
+<case guard="no" target="#done"/>
+</gate>
+<step id="fix" target="#review">
+Read `findings.md` and address each finding by editing the working tree. When you are done, write a one-line summary of what you changed to `changed.md`.
+</step>
+</loop>
+<done/>
+</workflow>

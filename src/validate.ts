@@ -37,10 +37,9 @@ export function checkLoop(graph: Graph): string[] {
       );
     }
   }
-  // A session block runs its members as turns of one live session, so it cannot
-  // contain a parallel group (concurrent members can't be sequential turns). Both
-  // are subgraphs, so this is a nesting check: a parallel group whose ancestry
-  // reaches a session block is rejected. Forks/loops inside a block stay allowed.
+  // A session block runs its members as turns of one live session, so concurrent
+  // members can't be sequential turns: reject a parallel group whose subgraph
+  // ancestry reaches a session block. Forks and loops inside a block are fine.
   for (const [name, kind] of graph.groupKind) {
     if (kind !== "parallel") {
       continue;
@@ -107,26 +106,23 @@ function hasCycle(graph: Graph): boolean {
   return false;
 }
 
-export function mainValidate(argv: string[]): number {
-  if (argv.length !== 1) {
-    process.stderr.write("usage: validate <path/to/loop.md>\n");
-    return 2;
-  }
-  const path = argv[0]!;
+// The gate `validate` and `compile` share, so they accept identical input and
+// report it identically: 2 on a read error, 1 on a bad loop, else the graph.
+export function loadValidatedGraph(path: string): { graph: Graph } | { code: 1 | 2 } {
   let text: string;
   try {
     text = readFileSync(path, { encoding: "utf-8" });
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     process.stderr.write(`cannot read ${path}: ${msg}\n`);
-    return 2;
+    return { code: 2 };
   }
   const blocks = countMermaidBlocks(text);
   if (blocks > 1) {
     process.stderr.write(
       `FAIL: ${path} has ${blocks} \`\`\`mermaid blocks; expected exactly 1\n`,
     );
-    return 1;
+    return { code: 1 };
   }
   let graph: Graph;
   try {
@@ -134,7 +130,7 @@ export function mainValidate(argv: string[]): number {
   } catch (e) {
     if (e instanceof LoopParseError) {
       process.stderr.write(`FAIL: ${path} does not parse: ${e.message}\n`);
-      return 1;
+      return { code: 1 };
     }
     throw e;
   }
@@ -144,7 +140,19 @@ export function mainValidate(argv: string[]): number {
     for (const problem of problems) {
       process.stderr.write("  - " + problem + "\n");
     }
-    return 1;
+    return { code: 1 };
+  }
+  return { graph };
+}
+
+export function mainValidate(argv: string[]): number {
+  if (argv.length !== 1) {
+    process.stderr.write("usage: validate <path/to/loop.md>\n");
+    return 2;
+  }
+  const result = loadValidatedGraph(argv[0]!);
+  if ("code" in result) {
+    return result.code;
   }
   process.stdout.write("OK\n");
   return 0;

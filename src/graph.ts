@@ -134,11 +134,24 @@ function splitLabel(raw: string): [string, string | null] {
   return [stripTags(raw).trim(), null];
 }
 
+// The document's first level-1 heading, which lives outside the mermaid block.
+// A single `#` plus whitespace, so `## Prompts` and `### id` never match.
+function extractTitle(text: string): string | null {
+  for (const line of text.split("\n")) {
+    const m = /^#[ \t]+(.+?)\s*$/.exec(line);
+    if (m) {
+      return m[1]!;
+    }
+  }
+  return null;
+}
+
 // Parse a loop.md (Markdown + fenced mermaid + ## Prompts) into a Graph. Pure, no I/O.
 export function parseLoop(text: string): Graph {
   const mermaid = extractMermaid(text);
   const prompts = extractPrompts(text);
   const graph = parseMermaid(mermaid);
+  graph.title = extractTitle(text);
   for (const [nodeId, prompt] of prompts) {
     const node = graph.nodes.get(nodeId);
     if (node !== undefined) {
