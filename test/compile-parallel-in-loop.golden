@@ -1,0 +1,24 @@
+<workflow name="Review on two axes until clean">
+You are running this workflow yourself, in one session. You own the control flow — there is no driver. Do the work described in each <step>, then follow that step's target="#id" to the next step. Do not skip or reorder steps.
+
+<loop max="4" enter="#correct" exit="#done">
+Repeat this region until the gate below tells you to stop. Track your pass count — you are capped at 4 passes; stop when the gate says stop or when you have finished 4 passes, whichever comes first.
+<parallel join="#merge">
+Use the Task tool to spawn one subagent per step below, run them concurrently, and wait for all to finish before continuing to the join target.
+<step id="correct">
+Review the working tree for correctness bugs. Write each one, one per line, to `correct.md`.
+</step>
+<step id="effect">
+Review the working tree for unintended side-effects. Write each one, one per line, to `effect.md`.
+</step>
+</parallel>
+<step id="merge" target="#check">
+Read `correct.md` and `effect.md`. Address every finding by editing the working tree, then write what is still outstanding to `findings.md`.
+</step>
+<gate id="check" check="any findings left?">
+<case guard="yes" target="#correct"/>
+<case guard="no" target="#done"/>
+</gate>
+</loop>
+<done/>
+</workflow>

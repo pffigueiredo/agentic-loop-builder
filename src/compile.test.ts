@@ -79,6 +79,94 @@ ship
     ]);
   });
 
+  test("a parallel group at the loop enter nests inside <loop>, not instead of it", () => {
+    // Regression: `correct` is BOTH the loop enter and a parallel member. When the
+    // parallel arm was classified first it returned before the loop arm ran, so no
+    // <loop> was emitted at all and the stop-check — excluded from the branch arm
+    // for being a stop-check — degraded into a targetless <step>, losing the retry
+    // and the exit. Loop is the outer construct, so it must open first.
+    const t = walk(parseLoop(asset("parallel-in-loop-loop.md")));
+    expect(kinds(t)).toEqual([
+      "workflow", "loop", "parallel", "step", "step", "/parallel",
+      "step", "gate", "/loop", "done", "/workflow",
+    ]);
+    const loop = t.find((x) => x.k === "loop") as Extract<Token, { k: "loop" }>;
+    expect(loop).toMatchObject({ max: 4, enter: "correct", exit: "done" });
+    const gate = t.find((x) => x.k === "gate") as Extract<Token, { k: "gate" }>;
+    expect(gate.cases).toEqual([
+      { guard: "yes", target: "correct" },
+      { guard: "no", target: "done" },
+    ]);
+  });
+
+  test("a parallel member with no in-edge of its own is still emitted", () => {
+    // Regression: region membership comes from reaches(), and nothing routes to
+    // `effect` individually — the group is entered as a whole — so it fell outside
+    // the region and was dropped from the tape entirely, silently compiling a
+    // two-axis review down to one axis. regionOf now closes over parallel groups.
+    const t = walk(parseLoop(asset("parallel-in-loop-loop.md")));
+    const steps = t.filter((x) => x.k === "step") as Extract<Token, { k: "step" }>[];
+    expect(steps.map((s) => s.id)).toEqual(["correct", "effect", "merge"]);
+  });
+
+  test("a parallel group mid-region nests too, dropping no member", () => {
+    // The other half of the regression: with the group in the MIDDLE of the region
+    // rather than at its enter, `b` has no in-edge of its own AND is not the enter,
+    // so reaches() left it out of the region and nothing else reached it — it
+    // vanished from the tape while the output still looked well-formed.
+    const MID = `# m
+\`\`\`mermaid
+flowchart TD
+    start["start"] -->|s.md| a
+    subgraph checks [run in parallel]
+        a["a"]
+        b["b"]
+    end
+    a -->|a.md| merge["merge"]
+    b -->|b.md| merge
+    merge -->|m.md| check{"clean? (stop after 4)"}
+    check -->|no: m.md| start
+    check -->|yes: m.md| done["done"]
+\`\`\`
+## Prompts
+### start
+Kick off.
+### a
+Check axis A.
+### b
+Check axis B.
+### merge
+Merge findings.
+### check
+Clean? End \`yes\` or \`no\`.
+`;
+    const t = walk(parseLoop(MID));
+    expect(kinds(t)).toEqual([
+      "workflow", "loop", "step", "parallel", "step", "step", "/parallel",
+      "step", "gate", "/loop", "done", "/workflow",
+    ]);
+    const steps = t.filter((x) => x.k === "step") as Extract<Token, { k: "step" }>[];
+    expect(steps.map((s) => s.id)).toEqual(["start", "a", "b", "merge"]);
+  });
+
+  test("every non-terminal node is emitted exactly once, on every fixture", () => {
+    // The property both regressions violated: one dropped a node, the other left
+    // a node unreachable. Cheaper to hold globally than to re-assert per fixture.
+    for (const name of [
+      "example-loop.md", "parallel-loop.md", "branch-loop.md",
+      "session-loop.md", "parallel-in-loop-loop.md",
+    ]) {
+      const graph = parseLoop(asset(name));
+      const ids = walk(graph)
+        .filter((x) => x.k === "step" || x.k === "gate" || x.k === "branch")
+        .map((x) => (x as { id: string }).id);
+      expect(ids.filter((x, i) => ids.indexOf(x) !== i), `${name} re-emits`).toEqual([]);
+      const missing = [...graph.nodes.keys()]
+        .filter((id) => !graph.isTerminal(id) && !ids.includes(id));
+      expect(missing, `${name} drops`).toEqual([]);
+    }
+  });
+
   test("artifacts / session / :::shared produce no token", () => {
     const t = walk(parseLoop(asset("parallel-loop.md")));
     // no token kind exists for edges/sessions/shared; nothing to assert beyond
@@ -126,6 +214,7 @@ describe("compile — golden byte-fidelity", () => {
     ["example-loop.md", "compile-example.golden"],
     ["parallel-loop.md", "compile-parallel.golden"],
     ["branch-loop.md", "compile-branch.golden"],
+    ["parallel-in-loop-loop.md", "compile-parallel-in-loop.golden"],
   ])("%s compiles to its golden", (fixture, expected) => {
     expect(compile(parseLoop(asset(fixture)))).toBe(golden(expected));
   });

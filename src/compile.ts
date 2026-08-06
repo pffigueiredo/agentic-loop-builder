@@ -47,6 +47,20 @@ function regionOf(graph: Graph, loop: Loop): Set<string> {
       region.add(id);
     }
   }
+  // A parallel group is atomic: its members run as one concurrent set, so a
+  // region cannot hold some and not others. reaches() alone misses a member with
+  // no in-edge of its own — the group is entered as a whole, so nothing routes to
+  // that member individually — which would leave the region's first-in-insertion-
+  // order node (the loop's enter, below) wrong whenever that member is declared
+  // first. Session groups are deliberately NOT closed over: they are an
+  // execution-mode grouping, not a control-flow one, and their members route
+  // individually.
+  for (const [name, members] of graph.groups) {
+    if (graph.groupKind.get(name) !== "parallel") continue;
+    if (members.some((m) => region.has(m))) {
+      for (const m of members) region.add(m);
+    }
+  }
   return region;
 }
 
@@ -77,15 +91,15 @@ function isParallelMember(graph: Graph, id: string): boolean {
 // walk follows edges from the entry node in control-flow order and emits the flat
 // tape. It is a small state machine — a FIFO worklist of pending cursor nodes plus
 // a shared emitted set — not an index scan over graph.nodes (which the gate-first
-// counterexample proves is the wrong spine). Processing the worklist front-to-back
-// keeps reconverging branch/loop arms in edge order: both arms of a <branch> emit
-// before the join node they share, matching the golden. The two enclosing kinds
-// (loop, parallel) emit their whole region contiguously between open/close tokens
-// via a bounded sub-walk, then enqueue the single node they exit into.
+// counterexample proves is the wrong spine). The two enclosing kinds (loop,
+// parallel) emit their whole region contiguously between open/close tokens, then
+// continue from the single node they exit into.
 //
-// Classification is fixed-priority (parallel-member → loop-enter → terminal →
-// guarded-decision → plain step); ties break on graph.edges order (preserved
-// because we iterate outEdges, which filters graph.edges in array order).
+// Every node goes through one classifier (emit) whose arms are fixed-priority:
+// loop-enter → parallel-member → terminal → stop-check gate → guarded branch →
+// plain step. Loop before parallel because a node can be both and the loop is
+// then the outer construct. Ties break on graph.edges order (preserved because we
+// iterate outEdges, which filters graph.edges in array order).
 export function walk(graph: Graph): Token[] {
   const tokens: Token[] = [];
   const emitted = new Set<string>();
@@ -101,6 +115,7 @@ export function walk(graph: Graph): Token[] {
   }
 
   const queue: string[] = [];
+  const openLoops = new Set<Loop>(); // loops already opened; see the loop arm
   const enqueue = (id: string | null): void => {
     if (id !== null) queue.push(id);
   };
@@ -110,52 +125,66 @@ export function walk(graph: Graph): Token[] {
     return outs.length === 1 ? outs[0]!.dst : null;
   };
 
-  // Emit the loop region's interior in control-flow order, bounded to the region.
-  // The stop-check becomes a <gate> whose cases include the exit target; only
-  // in-region successors are followed here — the exit is enqueued by the caller.
-  const emitInRegion = (id: string, region: Set<string>): void => {
-    if (!region.has(id) || emitted.has(id)) return;
-    emitted.add(id);
-    if (stopChecks.has(id)) {
-      const node = graph.nodes.get(id)!;
-      const cases = graph.outEdges(id).map((e) => ({ guard: e.guard ?? "", target: e.dst }));
-      tokens.push({ k: "gate", id, check: labelText(node.label), cases });
-    } else {
-      const node = graph.nodes.get(id)!;
-      tokens.push({ k: "step", id, target: targetOf(id), body: node.prompt ?? "" });
-    }
-    for (const e of graph.outEdges(id)) {
-      if (region.has(e.dst)) emitInRegion(e.dst, region);
-    }
-  };
-
-  const process = (id: string): void => {
+  // ONE classifier, used at top level and inside an enclosing region alike.
+  // `region` bounds it: null at top level, non-null while emitting a loop's
+  // interior. The bound changes only how a successor is followed (see advance),
+  // never which arms apply — so a construct is registered once and works in both
+  // positions. Keeping two classifiers instead (a full top-level one and a
+  // reduced in-region one) is what let a parallel group inside a loop compile to
+  // a bare step, since only the top-level one ever learned about parallel.
+  const emit = (id: string, region: Set<string> | null): void => {
     if (emitted.has(id)) return;
+    if (region !== null && !region.has(id)) return;
 
-    // 1. parallel member -> emit the whole set inside <parallel>, then the join.
+    // Follow a successor: recurse while bounded so the region stays contiguous
+    // between its open/close tokens; queue at top level so the current span
+    // finishes first (which is what keeps reconverging branch arms in edge order,
+    // both arms landing before the join node they share). An out-of-region
+    // successor is the loop's exit — left for the enclosing caller to enqueue.
+    const advance = (next: string | null): void => {
+      if (next === null) return;
+      if (region === null) {
+        queue.push(next);
+      } else if (region.has(next)) {
+        emit(next, region);
+      }
+    };
+
+    // 1. loop enter -> emit the region inside <loop>, then continue from the exit.
+    // BEFORE the parallel arm: when a node is both a loop enter and a parallel
+    // member (a concurrent group at the top of a retry loop), the loop is the
+    // outer construct and must open first — otherwise the parallel arm returns
+    // and the <loop> never opens at all.
+    //
+    // `openLoops` guards re-entry: opening a loop immediately re-classifies its
+    // own enter node, now bounded to the region, which would match this arm again
+    // forever. Marking it open first lets that second visit fall through to the
+    // arm that actually emits the node.
+    const loop = loopByEnter.get(id);
+    if (loop !== undefined && !openLoops.has(loop)) {
+      openLoops.add(loop);
+      const inner = regionOf(graph, loop);
+      const exit = loop.exitEdge ? loop.exitEdge.dst : id; // validated: exitEdge non-null
+      tokens.push({ k: "loop", max: loop.cap, enter: id, exit });
+      emit(id, inner);
+      tokens.push({ k: "/loop" });
+      advance(loop.exitEdge ? loop.exitEdge.dst : null);
+      return;
+    }
+
+    // 2. parallel member -> emit the whole set inside <parallel>, then the join.
     if (isParallelMember(graph, id)) {
       const group = graph.nodes.get(id)!.group!;
       const members = graph.groups.get(group) ?? [];
-      tokens.push({ k: "parallel", join: groupJoin(graph, members) });
+      const join = groupJoin(graph, members);
+      tokens.push({ k: "parallel", join });
       for (const m of members) {
         emitted.add(m);
         // Members carry NO target — the <parallel> wrapper owns the single exit.
         tokens.push({ k: "step", id: m, target: null, body: graph.nodes.get(m)!.prompt ?? "" });
       }
       tokens.push({ k: "/parallel" });
-      enqueue(groupJoin(graph, members));
-      return;
-    }
-
-    // 2. loop enter -> emit region inside <loop>, then continue from the exit.
-    const loop = loopByEnter.get(id);
-    if (loop !== undefined) {
-      const region = regionOf(graph, loop);
-      const exit = loop.exitEdge ? loop.exitEdge.dst : id; // validated: exitEdge non-null
-      tokens.push({ k: "loop", max: loop.cap, enter: id, exit });
-      emitInRegion(id, region);
-      tokens.push({ k: "/loop" });
-      enqueue(loop.exitEdge ? loop.exitEdge.dst : null);
+      advance(join);
       return;
     }
 
@@ -169,26 +198,36 @@ export function walk(graph: Graph): Token[] {
     const node = graph.nodes.get(id)!;
     const outs = graph.outEdges(id);
 
-    // 4. guarded forward decision (not a loop stop-check) -> <branch>, consumes
-    // nothing; arms are ordinary steps enqueued in edge order.
-    if (node.kind === "decision" && !stopChecks.has(id) && outs.some((e) => e.guard)) {
+    // 4. a loop's stop-check -> <gate>. Non-enclosing: one token whose cases are
+    // the continue target(s) plus the loop's declared exit, consuming nothing.
+    if (stopChecks.has(id)) {
       emitted.add(id);
       const cases = outs.map((e) => ({ guard: e.guard ?? "", target: e.dst }));
-      tokens.push({ k: "branch", id, decide: labelText(node.label), cases });
-      for (const e of outs) enqueue(e.dst);
+      tokens.push({ k: "gate", id, check: labelText(node.label), cases });
+      for (const e of outs) advance(e.dst);
       return;
     }
 
-    // 5. plain step.
+    // 5. guarded forward decision -> <branch>, also non-enclosing; the arms are
+    // ordinary steps emitted in edge order.
+    if (node.kind === "decision" && outs.some((e) => e.guard)) {
+      emitted.add(id);
+      const cases = outs.map((e) => ({ guard: e.guard ?? "", target: e.dst }));
+      tokens.push({ k: "branch", id, decide: labelText(node.label), cases });
+      for (const e of outs) advance(e.dst);
+      return;
+    }
+
+    // 6. plain step.
     emitted.add(id);
     tokens.push({ k: "step", id, target: targetOf(id), body: node.prompt ?? "" });
-    enqueue(targetOf(id));
+    advance(targetOf(id));
   };
 
   tokens.push({ k: "workflow", name: graph.title ?? "loop" });
   enqueue(entry(graph));
   while (queue.length > 0) {
-    process(queue.shift()!);
+    emit(queue.shift()!, null);
   }
   tokens.push({ k: "/workflow" });
   return tokens;
